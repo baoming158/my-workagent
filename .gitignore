@@ -1,1 +1,35 @@
 .workbuddy/*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Build artifacts (keep PyInstaller/py2app specs committed)
+build/
+dist/
+
+# Secrets & local config (keep .env.example committed)
+.env
+*.local
+
+# Logs
+*.log
+err.log
+
+# Packaged binaries (build artifacts, not source)
+agent-scaffold/backend/Setup.exe
+
+# NSIS toolchain (download NSIS 3.11 separately; installer.nsi stays committed)
+agent-scaffold/backend/nsis/
+

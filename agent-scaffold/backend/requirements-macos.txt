@@ -1,0 +1,29 @@
+# macOS 桌面端构建依赖（在 Mac 上构建 .app / .dmg 时使用）
+# 注意：Windows 版的 pythonnet / pywin32 是 Windows 专有，macOS 用 pyobjc 取代。
+
+# ---- 后端运行时 ----
+fastapi
+uvicorn
+openai
+python-dotenv
+
+# ---- 桌面窗口（pywebview 在 macOS 上自动用 WebKit / WKWebView）----
+pywebview
+
+# ---- 系统托盘（macOS 默认不启用，见 launcher._build_tray；启用需 pyobjc）----
+pystray
+
+# ---- pystray / osascript 弹窗依赖（pyobjc）----
+pyobjc-core
+pyobjc-framework-Cocoa
+pyobjc-framework-WebKit
+pyobjc-framework-SystemConfiguration
+
+# ---- 截图依赖 ----
+Pillow
+
+# ---- 可选：跨平台进程管理（kill_process 在 macOS 走 pgrep/kill，不强依赖）----
+psutil
+
+# ---- 打包 ----
+py2app

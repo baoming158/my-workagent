@@ -5,8 +5,11 @@ import subprocess
 import shutil
 import tempfile
 import datetime
+import io
+import contextlib
+import time
 import zoneinfo
-from config import TOOL_TIMEOUT
+from config import TOOL_TIMEOUT, SCREENSHOTS_DIR
 
 # 工具注册表：每个工具 = 一份给 LLM 看的 JSON Schema 描述 + 一个本地执行函数。
 TOOL_REGISTRY = {}
@@ -57,7 +60,34 @@ def get_current_time(timezone=None):
         "required": ["code"],
     },
 )
+def _inline_run_python(code: str) -> str:
+    """frozen 态（PyInstaller 打包）的 inline 执行路径。
+
+    原因：打包后 sys.executable = MiniAgentWorkbench.exe，
+    原 subprocess.run([sys.executable, codefile]) 会派生一个完全相同的 exe，
+    它会再次创建 pywebview 窗口 + 启动 uvicorn，永远不会自然退出，
+    直到 TOOL_TIMEOUT 触发 -> 用户看到"执行超时"。
+
+    解决：在 main 进程里直接 exec(code, sandbox_globals) + 收集 stdout/stderr。
+    风险：没有 OS 级 sandbox 边界；这是给本机用户跑的演示工具，信任度高，可接受。
+    """
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    g = {"__name__": "__sandbox__", "__builtins__": __builtins__}
+    try:
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            exec(code, g)
+    except SystemExit as e:
+        return f"[执行退出] SystemExit: {e.code}"
+    except Exception as e:
+        return f"[执行出错] {type(e).__name__}: {e}"
+    out = (buf_out.getvalue() + buf_err.getvalue()).strip()
+    return out[:4000] or "[无输出]"
+
+
 def run_python(code: str):
+    if getattr(sys, "frozen", False):
+        # 打包态：走 inline exec，避免子进程又开 webview 永远 hang
+        return _inline_run_python(code)
     fd, path = tempfile.mkstemp(suffix=".py")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -102,8 +132,37 @@ MAX_DIR_ENTRIES = 500
 
 
 def _resolve_path(path: str) -> str:
-    """把 ~ 和相对路径展开成绝对路径，统一用正斜杠。"""
-    return os.path.abspath(os.path.expanduser(path)).replace("\\", "/")
+    """把 ~、常见别名（桌面/Desktop）、相对路径展开成绝对路径，统一用正斜杠。"""
+    if not path:
+        return path
+    s = path.strip().strip('"').strip("'")
+    # 别名：桌面/Desktop -> 当前用户的桌面目录（覆盖最常见误用）
+    home = os.path.expanduser("~")
+    aliases = {
+        "桌面": os.path.join(home, "Desktop"),
+        "desktop": os.path.join(home, "Desktop"),
+        "~/桌面": os.path.join(home, "Desktop"),
+        "~/desktop": os.path.join(home, "Desktop"),
+        "~/Desktop": os.path.join(home, "Desktop"),
+        "下载": os.path.join(home, "Downloads"),
+        "downloads": os.path.join(home, "Downloads"),
+        "~/下载": os.path.join(home, "Downloads"),
+        "~/Downloads": os.path.join(home, "Downloads"),
+        "文档": os.path.join(home, "Documents"),
+        "documents": os.path.join(home, "Documents"),
+        "~/文档": os.path.join(home, "Documents"),
+        "~/Documents": os.path.join(home, "Documents"),
+    }
+    if s in aliases:
+        s = aliases[s]
+    else:
+        # 大小写不敏感兜底（Desktop/ desktop/ DESKTOP 都行）
+        lower = s.lower()
+        for k, v in aliases.items():
+            if k.lower() == lower:
+                s = v
+                break
+    return os.path.abspath(os.path.expanduser(s)).replace("\\", "/")
 
 
 @tool(
@@ -335,12 +394,176 @@ def _find_app(target: str):
     return None
 
 
+# ---------- 窗口 / 强制刷新辅助 ----------
+def _wait_for_window_title(sub: str, timeout: float = 10.0, poll: float = 0.4):
+    """轮询等待标题含 sub 的可见窗口出现，返回 hwnd 或 None。"""
+    import time
+    try:
+        import win32gui
+    except Exception:
+        return None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        found = [None]
+
+        def _cb(h, _):
+            t = win32gui.GetWindowText(h)
+            if sub in t and win32gui.IsWindowVisible(h) and not found[0]:
+                found[0] = h
+
+        try:
+            win32gui.EnumWindows(_cb, None)
+        except Exception:
+            pass
+        if found[0]:
+            return found[0]
+        time.sleep(poll)
+    return None
+
+
+def _force_refresh_known_app(window_title: str):
+    """对已知会出现「过期 UI」的应用（目前覆盖钉钉登录二维码），**真正杀进程**后重新拉起，
+    确保拿到全新 UI。仅在 window_title 命中已知应用名时生效，避免误关。
+
+    关键点：钉钉是单实例应用，os.startfile 会被 ShellExecute 识别为"已运行"→ 只会前置已有窗口，
+    不会真正重启 → 二维码不会刷新。所以必须 taskkill /F 杀干净整个进程树。"""
+    import time
+    if not window_title:
+        return False
+    targets = []  # [(应用名, 进程名列表)]
+    wl = window_title.lower()
+    if "钉钉" in window_title or "dingtalk" in wl:
+        targets.append(("钉钉", ["DingTalk.exe", "DingTalkLite.exe", "DingTalkLauncher.exe"]))
+    if not targets:
+        return False
+
+    killed_any = False
+    for app_name, proc_names in targets:
+        # 1) 真杀进程（先杀主进程，再杀进程树；并发杀，避开单实例复用）
+        for n in proc_names:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/IM", n],
+                               capture_output=True, timeout=8)
+            except Exception:
+                pass
+        # 兜底：枚举所有含 DingTalk 的进程，逐个 kill（防漏网子进程）
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            out = subprocess.run(
+                ["wmic", "process", "where", "name like '%DingTalk%'", "get", "ProcessId,Name"],
+                capture_output=True, text=True, timeout=8, startupinfo=si
+            ).stdout
+            for line in (out or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    try:
+                        subprocess.run(["taskkill", "/F", "/PID", parts[1]],
+                                       capture_output=True, timeout=5)
+                        killed_any = True
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        time.sleep(2.0)  # 让钉钉的托盘/服务进程完全退出
+
+        # 2) 重启 —— 用 Popen 直接调 exe（绕过 ShellExecute 单实例协调）
+        exe = _find_app(app_name)
+        if not exe:
+            continue
+        try:
+            subprocess.Popen([exe], shell=False, close_fds=True)
+        except Exception:
+            try:
+                if os.name == "nt":
+                    os.startfile(exe)
+                else:
+                    subprocess.Popen([exe], shell=False)
+            except Exception:
+                continue
+
+        # 3) 等窗口出现，再 settle 让二维码渲染
+        if _wait_for_window_title(window_title, timeout=15):
+            time.sleep(3.0)  # 钉钉启动到显示登录码需要 2~4 秒
+            return True
+    return killed_any
+
+
+@tool(
+    "open_and_screenshot",
+    "原子化「打开应用并立即截图」：先启动应用，轮询等待目标窗口出现，短暂 settle 后立刻截图。适合「打开钉钉并截图」这类对时效敏感（二维码 1~2 分钟即过期）的场景。",
+    {
+        "type": "object",
+        "properties": {
+            "name_or_path": {"type": "string", "description": "应用名或 exe 路径（钉钉/微信/QQ/浏览器等，或完整路径）"},
+            "window_title": {"type": "string", "description": "可选，要截的窗口标题关键字（如 钉钉）；留空则用应用名作标题关键字"},
+            "settle_seconds": {"type": "integer", "description": "窗口出现后再等几秒让 UI 渲染，默认 2，上限 8"},
+            "max_wait": {"type": "integer", "description": "等待窗口出现的最长时间（秒），默认 12，上限 30"},
+            "refresh_qr": {"type": "boolean", "description": "若为 true 且目标是钉钉，会先关闭再重开以拿到全新登录二维码，默认 false"},
+        },
+        "required": ["name_or_path"],
+    },
+)
+def open_and_screenshot(name_or_path: str, window_title: str = "", settle_seconds: int = 2, max_wait: int = 12, refresh_qr: bool = False):
+    import time
+    target = (name_or_path or "").strip()
+    if not target:
+        return "[错误] 请提供应用名或 exe 路径"
+    exe = _find_app(target)
+    if not exe:
+        return f"[未找到] 无法定位应用: {target}"
+
+    wl = (window_title or target).strip()
+    # 1) 可选：强制刷新（关旧+启新），主要给钉钉登录码过期用
+    if refresh_qr:
+        if not _force_refresh_known_app(wl):
+            # 不在已知列表或刷新失败，退回普通启动
+            try:
+                if os.name == "nt":
+                    os.startfile(exe)
+                else:
+                    subprocess.Popen([exe], shell=False)
+            except Exception as e:
+                return f"[启动失败] {type(e).__name__}: {e}"
+    else:
+        # 2) 正常启动
+        try:
+            if os.name == "nt":
+                os.startfile(exe)
+            else:
+                subprocess.Popen([exe], shell=False)
+        except Exception as e:
+            return f"[启动失败] {type(e).__name__}: {e}"
+
+    # 3) 轮询等待窗口
+    hwnd = _wait_for_window_title(wl, timeout=min(max(1, max_wait), 30))
+    if not hwnd:
+        return f"[未检测到窗口] 启动 {exe} 后 {max_wait}s 内没出现标题含「{wl}」的窗口"
+    # 4) 短暂 settle 让 UI 渲染
+    time.sleep(max(0, min(int(settle_seconds or 0), 8)))
+    # 5) 截窗口
+    try:
+        from PIL import ImageGrab
+        import win32gui
+        rect = win32gui.GetWindowRect(hwnd)
+        img = ImageGrab.grab(bbox=tuple(rect))
+    except Exception as e:
+        return f"[截图失败] {type(e).__name__}: {e}"
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(SCREENSHOTS_DIR, f"shot_{ts}.png")
+    try:
+        img.save(path)
+    except Exception as e:
+        return f"[保存失败] {type(e).__name__}: {e}"
+    rel = "/screenshots/" + os.path.basename(path)
+    w, h = img.size
+    return (f"📸 已打开并截图（窗口「{wl}」，{w}×{h}）：\n\n"
+            f"![screenshot]({rel})\n\n"
+            f"🔗 [查看原图（新窗口打开）]({rel})")
+
+
 # ---------- 截图工具（把界面/二维码回传给用户） ----------
-SCREENSHOTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshots")
-try:
-    os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-except OSError:
-    pass
+# SCREENSHOTS_DIR 统一由 config.py 提供（指向 %LOCALAPPDATA%/MiniAgentWorkbench/screenshots）
 
 
 @tool(
@@ -352,11 +575,12 @@ except OSError:
             "delay_seconds": {"type": "integer", "description": "截图前等待秒数，默认 3，上限 15"},
             "window_title": {"type": "string", "description": "可选，截取标题含该字的窗口（如 钉钉），优先级最高"},
             "auto_window": {"type": "boolean", "description": "未指定 window_title 时，是否自动截当前前台窗口（默认 true，能聚焦到刚打开的应用）"},
+            "refresh_qr": {"type": "boolean", "description": "若为 true 且 window_title 命中已知应用（钉钉），会先关闭再重开以拿到全新登录二维码，默认 false"},
         },
         "required": [],
     },
 )
-def screenshot(delay_seconds: int = 3, window_title: str = "", auto_window: bool = True):
+def screenshot(delay_seconds: int = 3, window_title: str = "", auto_window: bool = True, refresh_qr: bool = False):
     try:
         from PIL import ImageGrab
     except ImportError:
@@ -364,6 +588,10 @@ def screenshot(delay_seconds: int = 3, window_title: str = "", auto_window: bool
     import time
     if delay_seconds:
         time.sleep(max(0, min(int(delay_seconds), 15)))
+
+    # 强制刷新已知应用的过期 UI（如钉钉登录码），刷新后窗口会重建，让下方窗口选择重新匹配
+    if refresh_qr and window_title:
+        _force_refresh_known_app(window_title)
 
     bbox = None
     scope_label = None
@@ -420,3 +648,205 @@ def screenshot(delay_seconds: int = 3, window_title: str = "", auto_window: bool
     return (f"📸 已截图（{scope}，{w}×{h}）：\n\n"
             f"![screenshot]({rel})\n\n"
             f"🔗 [查看原图（新窗口打开）]({rel})")
+
+
+# ---------- 进程 / 服务管理（通用关闭工具） ----------
+# 设计要点（解决「agent 说关 mmm.bat 没查到」的根因）：
+#   .bat / .cmd 不是进程名，真正的进程是 cmd.exe，命令行里才含 mmm.bat。
+#   所以不能 taskkill /IM mmm.bat，必须按 进程名 / 命令行 / 窗口标题 / 服务名 多路匹配。
+#   本工具是通用的，关闭 mmm.bat、nginx、redis、DingTalk 等都走同一套逻辑。
+
+@tool(
+    "kill_process",
+    "关闭/终止本地电脑上匹配名称的进程或服务（通用，可关闭任意服务，不止 mmm.bat）。name 可传：进程名（如 DingTalk.exe）、命令行关键字（如 mmm、mmm.bat）、窗口标题关键字、或 Windows 服务名/显示名。会按 进程名→命令行→窗口标题→服务 多路查找，先优雅结束、超时再强制杀进程树；force=true 直接强制终止（含子进程）。找不到时明确回报而非误报。",
+    {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "要关闭的进程/服务名或关键字，例如 mmm.bat、mmm、DingTalk、nginx、redis"},
+            "force": {"type": "boolean", "description": "是否直接强制终止（含进程树）。默认 false（先优雅结束）"},
+        },
+        "required": ["name"],
+    },
+)
+def kill_process(name: str, force: bool = False):
+    term = (name or "").strip()
+    if not term:
+        return "[错误] 请提供要关闭的进程/服务名（name）"
+    if sys.platform == "win32":
+        return _kill_process_windows(term, force)
+    return _kill_process_posix(term, force)
+
+
+def _kill_process_windows(term, force):
+    """Windows：用 PowerShell 多路查找（进程名/命令行/窗口标题/服务）后终止。
+
+    为什么用 PowerShell 而不是 taskkill /IM：
+      taskkill /IM 只认精确镜像名（mmm.bat 不是镜像名），且不支持命令行模糊匹配，
+      所以之前会「没查到」。Get-CimInstance 能拿到 Name+CommandLine，Get-Process 能拿
+      MainWindowTitle，Get-Service 能拿服务名，三者并集后逐个 taskkill /PID（含 /T 杀进程树）。
+    """
+    ps = r'''
+$OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$term = $args[0]
+$force = [bool]::Parse($args[1])
+$ErrorActionPreference = "SilentlyContinue"
+# 注意：PowerShell 的 $PID 是自动变量（当前宿主进程 PID），大小写不敏感，
+# 若用 $pid 当循环变量会被同名自动变量覆盖、恒等于宿主 PID 导致全部误判为自身跳过。
+# 因此这里一律用 $procId 作为局部变量名，避开自动变量冲突。
+$pids = @{}   # procId -> desc
+$lines = @()
+
+# 排除自身（宿主进程），避免把正在运行本工具的桌面端一起关了。
+# 注意：只排除真正的宿主标识（冻结后的 MiniAgentWorkbench.exe、开发态的 launcher.py），
+# 绝不能排除项目目录名（agent-scaffold 等）——否则会误伤任何从项目目录启动的目标进程。
+$selfPid = $PID
+$excludeCmd = @("MiniAgentWorkbench", "launcher.py")
+
+# 1) 进程名 / 命令行（先收集再 foreach 遍历，避免管道闭包把匹配对象吞掉）
+$matched = Get-CimInstance Win32_Process | Where-Object {
+    ($_.Name -like "*$term*") -or ($_.CommandLine -and $_.CommandLine -like "*$term*")
+}
+foreach ($p in $matched) {
+    $procId = $p.ProcessId
+    if ($procId -eq $selfPid) { continue }
+    $cmd = ($p.CommandLine -replace "`r|`n", " ").Trim()
+    if (-not $cmd) { $cmd = $p.Name }
+    $skip = $false
+    foreach ($x in $excludeCmd) { if ($cmd -like "*$x*") { $skip = $true; break } }
+    if ($skip) { continue }
+    $pids[$procId] = "$($p.Name) | $cmd"
+}
+
+# 2) 窗口标题
+$winProcs = Get-Process | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle -like "*$term*" }
+foreach ($p in $winProcs) {
+    $procId = $p.Id
+    if ($procId -eq $selfPid) { continue }
+    if (-not $pids.ContainsKey($procId)) {
+        $pids[$procId] = "WindowTitle: $($p.MainWindowTitle) (Name=$($p.Name))"
+    }
+}
+
+# 3) Windows 服务
+$svcs = Get-Service | Where-Object { $_.Name -like "*$term*" -or $_.DisplayName -like "*$term*" }
+foreach ($s in $svcs) {
+    try {
+        Stop-Service -Name $s.Name -Force -ErrorAction Stop
+        $lines += "✅ 已停止服务: $($s.Name) ($($s.DisplayName))"
+    } catch {
+        $lines += "⚠️ 停止服务失败: $($s.Name) - $_"
+    }
+}
+
+if ($pids.Count -eq 0 -and $svcs.Count -eq 0) {
+    "🔍 未找到匹配 '$term' 的进程或服务（进程名/命令行/窗口标题/服务名 均不匹配）。"
+    exit 0
+}
+
+foreach ($kv in $pids.GetEnumerator()) {
+    $procId = $kv.Key; $desc = $kv.Value
+    if ($force) {
+        & taskkill /F /T /PID $procId 2>$null
+    } else {
+        & taskkill /PID $procId 2>$null
+        Start-Sleep -Milliseconds 800
+        & taskkill /F /T /PID $procId 2>$null
+    }
+    $lines += "🔪 已终止 PID=$procId ($desc)"
+}
+$lines -join "`n"
+'''
+    fd, path = tempfile.mkstemp(suffix=".ps1")
+    try:
+        # 必须带 BOM（utf-8-sig），否则 PowerShell 会按系统代码页(GBK)读取，
+        # 导致脚本里的非 ASCII（中文/emoji）变成乱码、字符串语法断裂。
+        with os.fdopen(fd, "w", encoding="utf-8-sig") as f:
+            f.write(ps)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", path, term, "true" if force else "false"],
+            capture_output=True, timeout=30,
+        )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    # PowerShell 在部分系统仍会按代码页输出，按字节捕获后做 UTF-8→GBK 回退
+    def _decode(b):
+        for enc in ("utf-8", "gbk", "cp936", "latin-1"):
+            try:
+                return b.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return b.decode("utf-8", "replace")
+
+    out = _decode(proc.stdout).strip()
+    err = _decode(proc.stderr).strip()
+    if proc.returncode != 0 and not out:
+        return f"[执行失败] kill 脚本返回 {proc.returncode}：{err[:500]}"
+    return out or "[无输出]"
+
+
+def _kill_process_posix(term, force):
+    """macOS / Linux：pgrep 匹配进程名+命令行；launchctl 匹配服务。"""
+    lines = []
+    # 1) 进程名 + 命令行
+    try:
+        out = subprocess.run(["pgrep", "-fl", term],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        out = ""
+    pids = {}
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            pids[int(parts[0])] = parts[1]
+    # 排除自身（桌面端进程）
+    self_pid = os.getpid()
+    for pid, cmd in pids.items():
+        if pid == self_pid:
+            continue
+        if force:
+            try:
+                subprocess.run(["kill", "-9", str(pid)],
+                               capture_output=True, timeout=5)
+                lines.append(f"🔪 已强制终止 PID={pid} ({cmd})")
+            except Exception as e:
+                lines.append(f"⚠️ 终止 PID={pid} 失败: {e}")
+        else:
+            try:
+                subprocess.run(["kill", "-15", str(pid)],
+                               capture_output=True, timeout=5)
+                time.sleep(0.8)
+                try:
+                    os.kill(pid, 0)
+                    # 仍存活 → 强杀
+                    subprocess.run(["kill", "-9", str(pid)],
+                                   capture_output=True, timeout=5)
+                except OSError:
+                    pass
+                lines.append(f"🔪 已终止 PID={pid} ({cmd})")
+            except Exception as e:
+                lines.append(f"⚠️ 终止 PID={pid} 失败: {e}")
+    # 2) launchd 服务（macOS）
+    try:
+        lc = subprocess.run(["launchctl", "list"],
+                            capture_output=True, text=True, timeout=10).stdout
+        for line in lc.splitlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 3 and term.lower() in cols[-1].lower():
+                label = cols[-1]
+                try:
+                    subprocess.run(["launchctl", "stop", label],
+                                   capture_output=True, timeout=10)
+                    lines.append(f"✅ 已停止 launchd 服务: {label}")
+                except Exception as e:
+                    lines.append(f"⚠️ 停止服务失败: {label} - {e}")
+    except Exception:
+        pass
+    if not lines:
+        return f"🔍 未找到匹配 '{term}' 的进程或 launchd 服务。"
+    return "\n".join(lines)
