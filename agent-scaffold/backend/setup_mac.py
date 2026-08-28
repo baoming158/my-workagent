@@ -6,7 +6,10 @@
 #   python setup_mac.py py2app
 #   # 之后用 package_mac.sh 包成 .dmg（含 Applications 快捷方式）
 #
-# 说明：
+# 重要前提：
+#   - py2app 必须用「framework 构建」的 Python（系统自带 Python 不是 framework 构建，
+#     py2app 会警告且 WebView 起不来）。推荐用官方 python.org 安装包，或
+#     `brew install python@3.11` 后据此建 venv。GitHub Actions 的 setup-python 已是 framework 构建。
 #   - 入口为 launcher.py（与 Windows 版同一份代码，平台差异由 platform_utils 屏蔽）。
 #   - frontend 目录作为资源拷进 .app/Contents/Resources/frontend，
 #     由 main._resolve_frontend_html 的 macOS 分支定位。
@@ -16,15 +19,31 @@ from setuptools import setup
 APP = ["launcher.py"]
 DATA_FILES = []
 
+# py2app 依赖自动探测有时漏掉 FastAPI/uvicorn/openai 的传递依赖，导致运行时
+# 「No module named pydantic / starlette / h11 ...」。这里显式声明，避免构建出的
+# .app 一启动就崩。pyobjc 相关模块由 pywebview/pystray 依赖引入，这里一并兜底。
 OPTIONS = {
     "argv_emulation": False,
     # 把整个 frontend 目录作为资源拷进 .app/Contents/Resources/frontend
     "resources": ["../frontend"],
     "packages": [
-        "fastapi", "uvicorn", "openai", "dotenv",
-        "pywebview", "pystray", "PIL",
+        # 后端运行时
+        "fastapi", "uvicorn", "starlette", "h11", "anyio", "sniffio", "click",
+        "typing_extensions", "dotenv",
+        "openai", "httpx", "charset_normalizer", "idna", "certifi", "urllib3",
+        # 数据校验（main.py 用了 pydantic.BaseModel）
+        "pydantic", "pydantic_core", "annotated_types",
+        # 桌面窗口 / 截图 / 托盘
+        "pywebview", "PIL", "pystray",
+        # 本项目模块
+        "platform_utils",
     ],
-    "includes": ["platform_utils"],
+    "includes": [
+        # pyobjc 框架模块（pywebview 在 macOS 走 Cocoa/WebKit，pystray 走 Cocoa）
+        "Cocoa", "WebKit", "SystemConfiguration",
+        # py2app 偶尔漏掉的单模块
+        "pkg_resources",
+    ],
     "plist": {
         "CFBundleName": "Mini Agent Workbench",
         "CFBundleDisplayName": "Mini Agent Workbench",

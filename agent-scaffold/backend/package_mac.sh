@@ -5,6 +5,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP_NAME="Mini Agent Workbench"
+DMG_NAME="MiniAgentWorkbench.dmg"   # 无空格，便于 CI 上传 / 命令行操作
 PYTHON=${PYTHON:-python3}
 
 echo "==> 1) 创建 venv 并安装依赖"
@@ -36,8 +37,10 @@ if command -v create-dmg >/dev/null 2>&1; then
   rm -rf "$DMG_DIR" && mkdir -p "$DMG_DIR"
   cp -R "$APP_PATH" "$DMG_DIR/"
   ln -s /Applications "$DMG_DIR/Applications" 2>/dev/null || true
-  create-dmg "$APP_NAME.dmg" "$DMG_DIR" || echo "create-dmg 失败，可手动用 Disk Utility 制作"
-  echo "==> 完成：$APP_NAME.dmg"
+  # 若已存在同名 dmg 先删，避免 create-dmg 报“文件已存在”
+  rm -f "dist/$DMG_NAME"
+  create-dmg "dist/$DMG_NAME" "$DMG_DIR" || echo "create-dmg 失败，可手动用 Disk Utility 制作"
+  echo "==> 完成：dist/$DMG_NAME"
 else
   echo "==> 跳过 .dmg（未安装 create-dmg）。安装方式："
   echo "      brew install create-dmg 后重跑本脚本，"
@@ -47,5 +50,5 @@ fi
 echo ""
 echo "==> 分发给他人（他机双击不报『无法验证开发者』）需要 Apple 开发者签名 + 公证："
 echo "    codesign --deep --force --options runtime -s 'Developer ID Application: <你的证书>' \"$APP_PATH\""
-echo "    xcrun notarytool submit \"$APP_NAME.dmg\" --keychain-profile '<profile>' --wait"
-echo "    xcrun stapler staple \"$APP_NAME.dmg\""
+echo "    xcrun notarytool submit \"dist/$DMG_NAME\" --keychain-profile '<profile>' --wait"
+echo "    xcrun stapler staple \"dist/$DMG_NAME\""

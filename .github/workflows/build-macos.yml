@@ -1,0 +1,35 @@
+name: Build macOS .dmg
+
+# 在 macOS runner 上自动构建可分发的 .app / .dmg。
+# 本工作流在 Windows 开发机上无法运行（py2app/pyobjc 必须 macOS），
+# 推到 GitHub 后由 macos-latest runner 完成构建，产物在 Actions 页「Artifacts」下载。
+on:
+  workflow_dispatch:        # 手动在 Actions 页点 “Run workflow”
+  push:
+    branches: [feature/macos-port]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python (framework build, required by py2app)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install create-dmg
+        run: brew install create-dmg
+
+      - name: Build .app and .dmg
+        working-directory: agent-scaffold/backend
+        run: bash package_mac.sh
+
+      - name: Upload .dmg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniAgentWorkbench-macOS
+          # package_mac.sh 输出到 agent-scaffold/backend/dist/MiniAgentWorkbench.dmg
+          path: agent-scaffold/backend/dist/MiniAgentWorkbench.dmg
+          if-no-files-found: error
