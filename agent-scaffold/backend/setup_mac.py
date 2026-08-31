@@ -30,11 +30,13 @@ OPTIONS = {
         # 后端运行时
         "fastapi", "uvicorn", "starlette", "h11", "anyio", "sniffio", "click",
         "typing_extensions", "dotenv",
-        "openai", "httpx", "charset_normalizer", "idna", "certifi", "urllib3",
+        "openai", "httpx2", "idna",
+        # 注：openai>=3 依赖已迁移为 httpx2/httpcore2（httpx 的马甲包），
+        # 旧版依赖 charset_normalizer/certifi/urllib3 已不存在于依赖树，勿再声明。
         # 数据校验（main.py 用了 pydantic.BaseModel）
         "pydantic", "pydantic_core", "annotated_types",
-        # 桌面窗口 / 截图 / 托盘
-        "pywebview", "PIL", "pystray",
+        # 桌面窗口 / 截图 / 托盘（pywebview 的导入名是 webview，不是 pip 包名）
+        "webview", "PIL", "pystray",
         # 本项目模块
         "platform_utils",
     ],

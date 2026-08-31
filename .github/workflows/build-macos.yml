@@ -6,7 +6,7 @@ name: Build macOS .dmg
 on:
   workflow_dispatch:        # 手动在 Actions 页点 “Run workflow”
   push:
-    branches: [feature/macos-port]
+    branches: [feature-macos-port]
 
 jobs:
   build-macos:
