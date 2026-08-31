@@ -6,6 +6,8 @@ fastapi
 uvicorn
 openai
 python-dotenv
+# py2app 打包后 macOS 系统证书可能不可访问，显式带 certifi 兜底
+certifi
 
 # ---- 桌面窗口（pywebview 在 macOS 上自动用 WebKit / WKWebView）----
 pywebview

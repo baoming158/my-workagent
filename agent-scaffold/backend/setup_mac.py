@@ -30,9 +30,12 @@ OPTIONS = {
         # 后端运行时
         "fastapi", "uvicorn", "starlette", "h11", "anyio", "sniffio", "click",
         "typing_extensions", "dotenv",
-        "openai", "httpx2", "idna",
+        "openai", "httpx2", "httpcore2", "idna", "truststore", "jiter",
         # 注：openai>=3 依赖已迁移为 httpx2/httpcore2（httpx 的马甲包），
-        # 旧版依赖 charset_normalizer/certifi/urllib3 已不存在于依赖树，勿再声明。
+        # 旧版依赖 charset_normalizer/urllib3 已不存在于依赖树，勿再声明。
+        # certifi 虽非 openai 依赖，但 py2app 打包后 macOS 系统证书可能访问失败，
+        # 显式打包并在 launcher.py 中设 SSL_CERT_FILE 兜底。
+        "certifi",
         # 数据校验（main.py 用了 pydantic.BaseModel）
         "pydantic", "pydantic_core", "annotated_types",
         # 桌面窗口 / 截图 / 托盘（pywebview 的导入名是 webview，不是 pip 包名）

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sys
 import threading
@@ -26,6 +27,7 @@ from platform_utils import get_app_support_dir
 _env_lock = threading.Lock()
 # 上一次 LLM 调用错误（前端轮询展示；agent.py 接到 OpenAI 异常时可写入）
 LAST_ERROR = {"text": ""}
+log = logging.getLogger("main")
 
 
 def _resolve_frontend_html():
@@ -318,7 +320,11 @@ def chat(req: ChatRequest):
             for evt in run_agent(req.message):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         except Exception as e:
+            import traceback
+            err_detail = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
             LAST_ERROR["text"] = str(e)
+            # 完整堆栈打到日志，便于 server.log 排查打包态问题
+            log.exception("/chat event_stream 异常: %s", err_detail)
             yield f"data: {json.dumps({'type':'error','text':str(e)}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")

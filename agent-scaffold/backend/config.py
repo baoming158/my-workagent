@@ -3,10 +3,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# 默认值与 launcher._MOCK_ENV 保持一致：阿里云百炼 DashScope + qwen-plus，
+# 默认值与 launcher._MOCK_ENV 保持一致：SiliconFlow + DeepSeek-V3，
 # 减少用户在 ⚙ 设置里手动逐项填写的负担。
-DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-DEFAULT_MODEL = "qwen-plus"
+DEFAULT_BASE_URL = "https://api.siliconflow.cn/v1"
+DEFAULT_MODEL = "deepseek-ai/DeepSeek-V3"
 
 LLM_API_KEY = os.getenv("OPENAI_API_KEY", "")
 LLM_BASE_URL = os.getenv("OPENAI_BASE_URL", DEFAULT_BASE_URL)

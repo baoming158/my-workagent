@@ -1,7 +1,10 @@
 import json
 import re
+import logging
 from openai import OpenAI
 from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, USE_MOCK, MAX_STEPS
+
+log = logging.getLogger("agent")
 from tools import (
     tools_for_llm,
     execute_tool,
@@ -89,9 +92,11 @@ def run_agent(user_message):
 
     messages = _build_messages(user_message)
     tools = [{"type": "function", "function": f} for f in tools_for_llm()]
+    log.info("创建 OpenAI client: base_url=%s model=%s key_len=%s", LLM_BASE_URL, LLM_MODEL, len(LLM_API_KEY or ""))
     client = OpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL)
 
     for _ in range(MAX_STEPS):
+        log.info("调用 chat.completions.create")
         stream = client.chat.completions.create(
             model=LLM_MODEL,
             messages=messages,

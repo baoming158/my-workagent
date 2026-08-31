@@ -82,15 +82,15 @@ PORT, port_note = _pick_port(int(os.getenv("MINIAGENT_PORT", "8000")))
 URL = f"http://127.0.0.1:{PORT}"
 
 # 首次运行无 .env 时自动生成的最简配置：默认走「真实调用大模型」(USE_MOCK=0)。
-# OPENAI_BASE_URL/MODEL 默认按用户上次给过的「阿里云百炼 DashScope + qwen-plus」预填，
+# OPENAI_BASE_URL/MODEL 默认按用户指定「SiliconFlow + DeepSeek-V3」预填，
 # 减少首次启动后还要再到 ⚙ 设置里手动输入的工作量。
 _MOCK_ENV = (
     "# 由启动器自动生成。\n"
     "# 默认 USE_MOCK=0：真实调用大模型（推荐）。\n"
     "# 首次使用请到右上角 ⚙ 设置里粘贴 OPENAI_API_KEY，然后退出再打开一次本程序即可。\n"
     "OPENAI_API_KEY=\n"
-    "OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1\n"
-    "MODEL=qwen-plus\n"
+    "OPENAI_BASE_URL=https://api.siliconflow.cn/v1\n"
+    "MODEL=deepseek-ai/DeepSeek-V3\n"
     "USE_MOCK=0\n"
     "MAX_STEPS=8\n"
     "TOOL_TIMEOUT=10\n"
@@ -188,6 +188,21 @@ _has_env = os.path.isfile(_env_path)
 os.chdir(BASE_DIR)
 from dotenv import load_dotenv
 load_dotenv(_env_path, override=True)
+
+# py2app 打包后的 .app 会自动设置 SSL_CERT_FILE 为
+#   Contents/Resources/openssl.ca/no-such-file
+# 但该文件并不存在，导致 httpx2 调用 ssl.create_default_context(cafile=...) 时报
+# FileNotFoundError。若 certifi 可用，强制覆盖为真实证书路径。
+try:
+    import certifi
+    cert_path = certifi.where()
+    if cert_path and __import__("os").path.isfile(cert_path):
+        os.environ["SSL_CERT_FILE"] = cert_path
+        log.info("已覆盖 SSL_CERT_FILE=%s", cert_path)
+    else:
+        log.warning("certifi.where() 返回无效路径：%s", cert_path)
+except Exception as e:
+    log.warning("设置 SSL_CERT_FILE 失败：%s", e)
 
 import uvicorn
 from main import app  # main -> agent -> tools -> config（含 load_dotenv）
