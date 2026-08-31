@@ -45,7 +45,7 @@ OPTIONS = {
     ],
     "includes": [
         # pyobjc 框架模块（pywebview 在 macOS 走 Cocoa/WebKit，pystray 走 Cocoa）
-        "Cocoa", "WebKit", "SystemConfiguration",
+        "Cocoa", "WebKit", "SystemConfiguration", "Quartz",
         # py2app 偶尔漏掉的单模块
         "pkg_resources",
     ],

@@ -500,39 +500,139 @@ def _find_app_macos(target: str):
     return t
 
 
+def _launch_macos(exe: str):
+    """macOS 非阻塞启动应用：.app 包路径用 `open`，bundle 名用 `open -a`。"""
+    if os.path.isdir(exe) and exe.endswith(".app"):
+        subprocess.Popen(["open", exe], shell=False)
+    else:
+        subprocess.Popen(["open", "-a", exe], shell=False)
+
+
 # ---------- 窗口 / 强制刷新辅助 ----------
-def _wait_for_window_title(sub: str, timeout: float = 10.0, poll: float = 0.4):
-    """轮询等待标题含 sub 的可见窗口出现，返回 hwnd 或 None。"""
-    import time
+def _find_window_by_title(sub: str):
+    """查找当前可见窗口。Windows 返回 (hwnd, rect)；macOS 返回 (win_dict, rect)。"""
+    if sys.platform == "darwin":
+        return _find_window_by_title_mac(sub)
     try:
         import win32gui
     except Exception:
-        return None
+        return None, None
+    found = [None]
+
+    def _cb(h, _):
+        t = win32gui.GetWindowText(h)
+        if sub in t and win32gui.IsWindowVisible(h) and not found[0]:
+            found[0] = h
+
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    if found[0]:
+        return found[0], win32gui.GetWindowRect(found[0])
+    return None, None
+
+
+def _find_window_by_title_mac(sub: str):
+    """macOS：匹配 kCGWindowName（窗口标题）或 kCGWindowOwnerName（应用进程名）。
+    支持中文别名（如「钉钉」→ 匹配 owner='DingTalk'）。
+
+    注意：现代 macOS 应用窗口的 kCGWindowName 通常为空（统一交通灯按钮左侧无文字），
+    必须依赖 kCGWindowOwnerName 匹配。"""
+    try:
+        import Quartz
+    except Exception:
+        return None, None
+
+    # 构造匹配关键字集合：原名 + 中文别名对应的英文 bundle 名
+    keys = {sub}
+    for app_name, bundles in _KNOWN_APPS_MAC.items():
+        if sub == app_name or sub in app_name:
+            keys.update(bundles)
+    keys_lower = {k.lower() for k in keys if k}
+
+    window_list = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+        Quartz.kCGNullWindowID,
+    )
+    matches = []
+    for win in window_list:
+        title = win.get(Quartz.kCGWindowName, "")
+        owner = win.get(Quartz.kCGWindowOwnerName, "")
+        alpha = win.get(Quartz.kCGWindowAlpha, 0)
+        if alpha <= 0:
+            continue
+        # 优先精确匹配 owner（"DingTalk" 完整匹配），其次 title，最后子串匹配
+        owner_l = owner.lower()
+        title_l = title.lower()
+        exact = any(k and owner_l == k for k in keys_lower)
+        contains = False
+        if not exact:
+            for k in keys_lower:
+                if k and (k in title_l or k in owner_l):
+                    contains = True
+                    break
+        if not (exact or contains):
+            continue
+        bounds = win.get(Quartz.kCGWindowBounds)
+        if not bounds:
+            continue
+        x, y = int(bounds.get("X", 0)), int(bounds.get("Y", 0))
+        w, h = int(bounds.get("Width", 0)), int(bounds.get("Height", 0))
+        if w <= 0 or h <= 0:
+            continue
+        layer = int(win.get(Quartz.kCGWindowLayer, 0))
+        matches.append((win, x, y, w, h, layer, exact))
+
+    if not matches:
+        return None, None
+
+    # 排序：精确匹配优先；layer=0（普通窗口）优先；面积大的优先
+    matches.sort(key=lambda m: (-m[6], abs(m[5]), -(m[3] * m[4])))
+    win, x, y, w, h, *_ = matches[0]
+
+    # Quartz 返回的是物理像素（左下角原点），Pillow/screencapture 期望逻辑坐标（左上角原点）。
+    # 用 NSScreen 获取缩放因子和逻辑屏幕高度做转换。
+    try:
+        from Cocoa import NSScreen
+        screen = NSScreen.mainScreen() or NSScreen.screens()[0]
+        scale = float(screen.backingScaleFactor())
+        logical_h = float(screen.frame().size.height)
+    except Exception:
+        scale, logical_h = 1.0, None
+    if scale and logical_h:
+        x_log = x / scale
+        y_log_from_bottom = y / scale
+        w_log = w / scale
+        h_log = h / scale
+        y_top = logical_h - y_log_from_bottom - h_log
+        return win, (int(x_log), int(y_top), int(x_log + w_log), int(y_top + h_log))
+    # 兜底：未取到缩放因子时直接传物理坐标
+    return win, (x, y, x + w, y + h)
+
+
+def _wait_for_window_title(sub: str, timeout: float = 10.0, poll: float = 0.4):
+    """轮询等待标题含 sub 的可见窗口出现，返回平台相关的窗口句柄或 None。"""
+    import time
     deadline = time.time() + timeout
     while time.time() < deadline:
-        found = [None]
-
-        def _cb(h, _):
-            t = win32gui.GetWindowText(h)
-            if sub in t and win32gui.IsWindowVisible(h) and not found[0]:
-                found[0] = h
-
-        try:
-            win32gui.EnumWindows(_cb, None)
-        except Exception:
-            pass
-        if found[0]:
-            return found[0]
+        win, _ = _find_window_by_title(sub)
+        if win:
+            return win
         time.sleep(poll)
     return None
 
 
 def _force_refresh_known_app(window_title: str):
     """对已知会出现「过期 UI」的应用（目前覆盖钉钉登录二维码），**真正杀进程**后重新拉起，
-    确保拿到全新 UI。仅在 window_title 命中已知应用名时生效，避免误关。
+    确保拿到全新 UI。仅在 window_title 命中已知应用名时生效，避免误关。"""
+    if sys.platform == "darwin":
+        return _force_refresh_known_app_mac(window_title)
+    return _force_refresh_known_app_windows(window_title)
 
-    关键点：钉钉是单实例应用，os.startfile 会被 ShellExecute 识别为"已运行"→ 只会前置已有窗口，
-    不会真正重启 → 二维码不会刷新。所以必须 taskkill /F 杀干净整个进程树。"""
+
+def _force_refresh_known_app_windows(window_title: str):
+    """Windows：钉钉单实例，os.startfile 只会前置旧窗口，必须 taskkill 杀进程树后重启。"""
     import time
     if not window_title:
         return False
@@ -595,6 +695,44 @@ def _force_refresh_known_app(window_title: str):
     return killed_any
 
 
+def _force_refresh_known_app_mac(window_title: str):
+    """macOS：pkill 杀掉钉钉相关进程后，用 open -a 重启，拿到全新登录二维码。"""
+    import time
+    if not window_title:
+        return False
+    targets = []
+    wl = window_title.lower()
+    if "钉钉" in window_title or "dingtalk" in wl:
+        targets.append(("钉钉", ["DingTalk", "DingTalkLite"]))
+    if not targets:
+        return False
+
+    for app_name, proc_keywords in targets:
+        # 1) 杀进程（含子进程/相关守护）
+        for kw in proc_keywords:
+            try:
+                subprocess.run(["pkill", "-9", "-f", kw],
+                               capture_output=True, timeout=5)
+            except Exception:
+                pass
+        time.sleep(2.0)  # 让托盘/服务进程退出
+
+        # 2) 重启
+        exe = _find_app(app_name)
+        if not exe:
+            continue
+        try:
+            _launch_macos(exe)
+        except Exception:
+            continue
+
+        # 3) 等窗口出现，再 settle 让二维码渲染
+        if _wait_for_window_title(window_title, timeout=15):
+            time.sleep(3.0)
+            return True
+    return bool(targets)
+
+
 @tool(
     "open_and_screenshot",
     "原子化「打开应用并立即截图」：先启动应用，轮询等待目标窗口出现，短暂 settle 后立刻截图。适合「打开钉钉并截图」这类对时效敏感（二维码 1~2 分钟即过期）的场景。",
@@ -625,7 +763,9 @@ def open_and_screenshot(name_or_path: str, window_title: str = "", settle_second
         if not _force_refresh_known_app(wl):
             # 不在已知列表或刷新失败，退回普通启动
             try:
-                if os.name == "nt":
+                if sys.platform == "darwin":
+                    _launch_macos(exe)
+                elif os.name == "nt":
                     os.startfile(exe)
                 else:
                     subprocess.Popen([exe], shell=False)
@@ -634,7 +774,9 @@ def open_and_screenshot(name_or_path: str, window_title: str = "", settle_second
     else:
         # 2) 正常启动
         try:
-            if os.name == "nt":
+            if sys.platform == "darwin":
+                _launch_macos(exe)
+            elif os.name == "nt":
                 os.startfile(exe)
             else:
                 subprocess.Popen([exe], shell=False)
@@ -642,17 +784,23 @@ def open_and_screenshot(name_or_path: str, window_title: str = "", settle_second
             return f"[启动失败] {type(e).__name__}: {e}"
 
     # 3) 轮询等待窗口
-    hwnd = _wait_for_window_title(wl, timeout=min(max(1, max_wait), 30))
-    if not hwnd:
+    win_handle = _wait_for_window_title(wl, timeout=min(max(1, max_wait), 30))
+    if not win_handle:
         return f"[未检测到窗口] 启动 {exe} 后 {max_wait}s 内没出现标题含「{wl}」的窗口"
     # 4) 短暂 settle 让 UI 渲染
     time.sleep(max(0, min(int(settle_seconds or 0), 8)))
     # 5) 截窗口
     try:
         from PIL import ImageGrab
-        import win32gui
-        rect = win32gui.GetWindowRect(hwnd)
-        img = ImageGrab.grab(bbox=tuple(rect))
+        if sys.platform == "darwin":
+            _, rect = _find_window_by_title_mac(wl)
+            if not rect:
+                return "[截图失败] macOS 下未获取到窗口边界"
+            img = ImageGrab.grab(bbox=rect)
+        else:
+            import win32gui
+            rect = win32gui.GetWindowRect(win_handle)
+            img = ImageGrab.grab(bbox=tuple(rect))
     except Exception as e:
         return f"[截图失败] {type(e).__name__}: {e}"
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -704,39 +852,69 @@ def screenshot(delay_seconds: int = 3, window_title: str = "", auto_window: bool
 
     # 优先级：指定窗口标题 > 自动前台窗口 > 全屏
     if window_title:
-        try:
-            import win32gui
-            found = [None]
-
-            def _cb(h, _):
-                t = win32gui.GetWindowText(h)
-                if window_title in t and win32gui.IsWindowVisible(h) and not found[0]:
-                    found[0] = h
-
-            win32gui.EnumWindows(_cb, None)
-            if found[0]:
-                bbox = win32gui.GetWindowRect(found[0])
+        if sys.platform == "darwin":
+            _, rect = _find_window_by_title_mac(window_title)
+            if rect:
+                bbox = rect
                 scope_label = window_title
             else:
                 scope_label = f"{window_title}（未找到）"
-        except Exception:
-            pass
+        else:
+            try:
+                import win32gui
+                found = [None]
+
+                def _cb(h, _):
+                    t = win32gui.GetWindowText(h)
+                    if window_title in t and win32gui.IsWindowVisible(h) and not found[0]:
+                        found[0] = h
+
+                win32gui.EnumWindows(_cb, None)
+                if found[0]:
+                    bbox = win32gui.GetWindowRect(found[0])
+                    scope_label = window_title
+                else:
+                    scope_label = f"{window_title}（未找到）"
+            except Exception:
+                pass
     elif auto_window:
-        try:
-            import win32gui
-            hwnd = win32gui.GetForegroundWindow()
-            if hwnd and win32gui.IsWindowVisible(hwnd):
-                rect = win32gui.GetWindowRect(hwnd)
-                w, hh = rect[2] - rect[0], rect[3] - rect[1]
-                # 过滤过小或明显全屏窗口，避免截到桌面/任务栏
-                if 200 < w < 5000 and 200 < hh < 5000:
-                    bbox = rect
-                    try:
-                        scope_label = win32gui.GetWindowText(hwnd) or "前台窗口"
-                    except Exception:
-                        scope_label = "前台窗口"
-        except Exception:
-            pass
+        if sys.platform == "darwin":
+            # macOS 自动前台窗口：取当前最上层可聚焦窗口（近似）
+            try:
+                import Quartz
+                window_list = Quartz.CGWindowListCopyWindowInfo(
+                    Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+                    Quartz.kCGNullWindowID,
+                )
+                # 取第一个有标题、非 Dock/通知的窗口
+                for win in window_list:
+                    title = win.get(Quartz.kCGWindowName, "")
+                    alpha = win.get(Quartz.kCGWindowAlpha, 0)
+                    owner = win.get(Quartz.kCGWindowOwnerName, "")
+                    if title and alpha > 0 and owner not in ("Window Server", "Dock", "Notification Center"):
+                        _, rect = _find_window_by_title_mac(title)
+                        if rect:
+                            bbox = rect
+                            scope_label = title
+                            break
+            except Exception:
+                pass
+        else:
+            try:
+                import win32gui
+                hwnd = win32gui.GetForegroundWindow()
+                if hwnd and win32gui.IsWindowVisible(hwnd):
+                    rect = win32gui.GetWindowRect(hwnd)
+                    w, hh = rect[2] - rect[0], rect[3] - rect[1]
+                    # 过滤过小或明显全屏窗口，避免截到桌面/任务栏
+                    if 200 < w < 5000 and 200 < hh < 5000:
+                        bbox = rect
+                        try:
+                            scope_label = win32gui.GetWindowText(hwnd) or "前台窗口"
+                        except Exception:
+                            scope_label = "前台窗口"
+            except Exception:
+                pass
 
     try:
         img = ImageGrab.grab(bbox=tuple(bbox)) if bbox else ImageGrab.grab()
