@@ -47,11 +47,11 @@ SYSTEM_PROMPT = (
     "4) `delay_seconds` 不要无脑用 3，钉钉等冷启动较慢的场景用 1~2 即可，主要靠 `open_and_screenshot` 的轮询机制保证窗口就绪。\n"
     "5) **不要重复调用同一工具**：除非用户明确要求重复执行（如「再查一次」），否则同一个指令（如「查桌面文件」）只调用一次对应工具，不要在多轮里重复发起相同的工具调用。\n"
     "\n"
-    "【文件系统路径规则（Windows）】\n"
-    "1) 「桌面 / Desktop / 桌面上有 X」→ 直接传 `桌面` 或 `Desktop` 即可，工具会自动展开到当前用户的桌面目录（C:\\Users\\<用户>\\Desktop），\n"
+    "【文件系统路径规则（Windows/macOS）】\n"
+    "1) 「桌面 / Desktop / 桌面上有 X」→ 直接传 `桌面` 或 `Desktop` 即可，工具会自动展开到当前用户的桌面目录，\n"
     "   不要传相对路径 `Desktop`，会被当作当前工作目录的子目录（一般不存在）。\n"
-    "2) 「下载 / Documents」同理，传 `下载` 或 `Documents`（大小写不敏感）。\n"
-    "3) 完整路径优先用绝对路径 + 正斜杠，例如 `D:/git_work/my-workagent`。\n"
+    "2) 「下载 / Downloads / 文档 / Documents」同理，传 `下载`、`Downloads` 或 `Documents`（大小写不敏感）。\n"
+    "3) Windows 完整路径优先用绝对路径 + 正斜杠，例如 `D:/git_work/my-workagent`；macOS 完整路径例如 `/Applications/WeChat.app`。\n"
     "4) 如果用户说「桌面上的文件列表」但实际上没找到，应优先去 `list_directory(path=\"桌面\", max_depth=1)`，再排查是否真的为空。\n"
 )
 

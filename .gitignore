@@ -33,3 +33,5 @@ agent-scaffold/backend/Setup.exe
 # NSIS toolchain (download NSIS 3.11 separately; installer.nsi stays committed)
 agent-scaffold/backend/nsis/
 
+agent-scaffold/backend/dist_dmg/
+agent-scaffold/backend/.DS_Store

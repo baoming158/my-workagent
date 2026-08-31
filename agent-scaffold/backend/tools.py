@@ -282,16 +282,36 @@ _KNOWN_APPS = {
     "浏览器": [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"],
 }
 
+# macOS 常见应用的中英映射（bundle 显示名 -> 候选 .app 包名）
+_KNOWN_APPS_MAC = {
+    "微信": ["WeChat"],
+    "wechat": ["WeChat"],
+    "钉钉": ["DingTalk", "DingTalkLite"],
+    "dingtalk": ["DingTalk"],
+    "qq": ["QQ"],
+    "企业微信": ["WeCom", "企业微信"],
+    "wxwork": ["WeCom"],
+    "浏览器": ["Google Chrome", "Safari", "Microsoft Edge", "Arc"],
+    "chrome": ["Google Chrome"],
+    "safari": ["Safari"],
+    "edge": ["Microsoft Edge"],
+    "firefox": ["Firefox"],
+    "vscode": ["Visual Studio Code"],
+    "vs code": ["Visual Studio Code"],
+    "记事本": ["TextEdit"],
+    "notepad": ["TextEdit"],
+}
+
 
 @tool(
     "launch_app",
-    "在本地电脑上启动一个应用程序。name_or_path 可传 exe 完整路径，也可传应用名（钉钉/微信/QQ/浏览器等）。会后台启动，不阻塞对话。",
+    "在本地电脑上启动一个应用程序。name_or_path 可传应用完整路径（Windows 传 .exe / macOS 传 .app），也可传应用名（钉钉/微信/QQ/浏览器/Chrome/Safari 等）。会后台启动，不阻塞对话。",
     {
         "type": "object",
         "properties": {
             "name_or_path": {
                 "type": "string",
-                "description": "应用名或 exe 绝对路径，例如 钉钉 或 C:\\Program Files (x86)\\DingTalk\\DingTalk.exe",
+                "description": "应用名或应用绝对路径，例如 钉钉、微信、/Applications/WeChat.app、C:\\Program Files (x86)\\DingTalk\\DingTalk.exe",
             }
         },
         "required": ["name_or_path"],
@@ -300,13 +320,20 @@ _KNOWN_APPS = {
 def launch_app(name_or_path: str):
     target = (name_or_path or "").strip()
     if not target:
-        return "[错误] 请提供应用名或 exe 路径"
+        return "[错误] 请提供应用名或路径"
 
     exe = _find_app(target)
     if not exe:
-        return f"[未找到] 无法定位应用: {target}。请直接提供 exe 的完整路径，或确认该软件已安装。"
+        return f"[未找到] 无法定位应用: {target}。请直接提供应用的完整路径，或确认该软件已安装。"
 
     try:
+        if sys.platform == "darwin":
+            # macOS：用 Launch Services 非阻塞启动；支持 .app 路径或 bundle 名
+            if os.path.isdir(exe) and exe.endswith(".app"):
+                subprocess.Popen(["open", exe], shell=False)
+            else:
+                subprocess.Popen(["open", "-a", exe], shell=False)
+            return f"✅ 已启动: {exe}"
         if os.name == "nt":
             os.startfile(exe)  # Windows 原生非阻塞打开，支持 exe/lnk/url/文件
         else:
@@ -315,14 +342,22 @@ def launch_app(name_or_path: str):
     except Exception as e:
         # 兜底：用 subprocess 启动
         try:
-            subprocess.Popen([exe], shell=False)
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", "-a", exe], shell=False)
+            elif os.name == "nt":
+                os.startfile(exe)
+            else:
+                subprocess.Popen([exe], shell=False)
             return f"✅ 已启动（备用方式）: {exe}"
         except Exception as e2:
             return f"[启动失败] 主方式: {type(e).__name__}: {e}；备用: {type(e2).__name__}: {e2}"
 
 
 def _find_app(target: str):
-    """按 路径 → 已知映射 → PATH → 常见安装根 的顺序定位 exe。"""
+    """按 路径 → 已知映射 → 系统应用目录 → Spotlight → open 兜底的顺序定位应用。"""
+    if sys.platform == "darwin":
+        return _find_app_macos(target)
+
     # 1. 直接当作路径
     if os.path.isfile(_resolve_path(target)):
         return _resolve_path(target)
@@ -392,6 +427,77 @@ def _find_app(target: str):
         except OSError:
             continue
     return None
+
+
+def _find_app_macos(target: str):
+    """macOS 应用定位：.app 路径 / 中英别名 / Applications 目录 / Spotlight / open -a 兜底。"""
+    t = (target or "").strip()
+    key = t.lower()
+    home = os.path.expanduser("~")
+
+    # 0. 直接给 .app 路径或内部二进制路径
+    resolved = _resolve_path(t)
+    if os.path.isdir(resolved) and resolved.endswith(".app"):
+        return resolved
+    if os.path.isfile(resolved):
+        return resolved
+
+    # 0b. 相对 .app 名（如 WeChat.app）去常见 Applications 目录找
+    if t.endswith(".app"):
+        for base in ["/Applications", "/System/Applications", os.path.join(home, "Applications")]:
+            full = os.path.join(base, t)
+            if os.path.isdir(full):
+                return full
+
+    # 1. 已知别名映射：命中中文/英文关键词 → 返回真实 .app 路径或 bundle 名
+    for app_name, bundle_names in _KNOWN_APPS_MAC.items():
+        if key in (app_name.lower(), app_name):
+            for bn in bundle_names:
+                for base in ["/Applications", "/System/Applications", os.path.join(home, "Applications")]:
+                    full = os.path.join(base, bn + ".app")
+                    if os.path.isdir(full):
+                        return full
+            # 应用已安装但不在常规目录时，交给 Launch Services 兜底
+            return bundle_names[0]
+
+    # 2. 在 Applications 目录里按包名模糊匹配
+    candidates = []
+    search_roots = ["/Applications", "/System/Applications", os.path.join(home, "Applications")]
+    for root in search_roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            for name in os.listdir(root):
+                if not name.endswith(".app"):
+                    continue
+                bundle = name[:-4]
+                bl = bundle.lower()
+                if bl == key or key in bl or key.replace(" ", "") in bl.replace(" ", ""):
+                    candidates.append((root, name, bundle))
+        except OSError:
+            continue
+    if candidates:
+        # 精确匹配优先
+        for root, name, bundle in candidates:
+            if bundle.lower() == key:
+                return os.path.join(root, name)
+        return os.path.join(candidates[0][0], candidates[0][1])
+
+    # 3. Spotlight（mdfind）按显示名搜索
+    try:
+        out = subprocess.run(
+            ["mdfind", f'kMDItemKind == "Application" && kMDItemDisplayName == "{t}"*'],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        for line in out.splitlines():
+            line = line.strip()
+            if line.endswith(".app") and os.path.isdir(line):
+                return line
+    except Exception:
+        pass
+
+    # 4. 最终兜底：让 open -a 自己通过 Launch Services 解析
+    return t
 
 
 # ---------- 窗口 / 强制刷新辅助 ----------
