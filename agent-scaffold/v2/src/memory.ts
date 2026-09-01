@@ -11,12 +11,14 @@ import { APP_SUPPORT_DIR } from './config';
  *  - messages(id, conv_id, role, content, ts)    跨轮对话历史（解决"每次从零"）
  *  - memory_facts(key, value, updated_at)        长期用户偏好/事实
  *  - tool_logs(id, ts, tool, args, result, ok)   工具调用审计（对标 WorkBuddy 审计留痕）
+ *  - llm_logs(id, ts, conv_id, question, model, base_url, prompt_tokens, completion_tokens,
+ *             total_tokens, duration_ms, ok, error)   每次 LLM 调用留痕（模型地址 + token 消耗）
  */
 
 let db: any = null;
 let useJson = false;
 const jsonPath = path.join(APP_SUPPORT_DIR, 'memory.json');
-let json: any = { conversations: {}, facts: {}, toolLogs: [] };
+let json: any = { conversations: {}, facts: {}, toolLogs: [], llmLogs: [] };
 
 export function initMemory() {
   try {
@@ -36,6 +38,13 @@ export function initMemory() {
       CREATE TABLE IF NOT EXISTS tool_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER, tool TEXT, args TEXT, result TEXT, ok INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS llm_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER, conv_id TEXT, question TEXT,
+        model TEXT, base_url TEXT,
+        prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER,
+        duration_ms INTEGER, ok INTEGER, error TEXT
       );
     `);
     console.log('[memory] SQLite 持久化已启用');
@@ -214,13 +223,55 @@ export function listConversations() {
   return db.prepare('SELECT id, title, created_at, (SELECT COUNT(*) FROM messages m WHERE m.conv_id=c.id) AS messages FROM conversations c ORDER BY created_at DESC').all();
 }
 
-export function resetMemory() {
+/**
+ * 每次 LLM 调用留痕（真实引擎每 step 一次；mock 引擎记一条 model='mock'）。
+ * ok=0 时 error 记录失败原因，token 字段可为 null（部分 provider 流式不回 usage）。
+ */
+export function logLlmCall(rec: {
+  conv_id: string; question: string; model: string; base_url: string;
+  prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null;
+  duration_ms: number; ok: boolean; error?: string;
+}) {
+  const row = {
+    ts: Date.now(),
+    conv_id: rec.conv_id,
+    question: String(rec.question || '').slice(0, 200),
+    model: rec.model || '',
+    base_url: rec.base_url || '',
+    prompt_tokens: rec.prompt_tokens ?? null,
+    completion_tokens: rec.completion_tokens ?? null,
+    total_tokens: rec.total_tokens ?? null,
+    duration_ms: Math.round(rec.duration_ms || 0),
+    ok: rec.ok ? 1 : 0,
+    error: rec.error ? String(rec.error).slice(0, 500) : null,
+  };
   if (useJson) {
-    json = { conversations: {}, facts: {}, toolLogs: [] };
+    json.llmLogs.push(row);
+    if (json.llmLogs.length > 500) json.llmLogs.shift();
     persistJson();
     return;
   }
-  db.exec('DELETE FROM messages; DELETE FROM conversations; DELETE FROM memory_facts; DELETE FROM tool_logs;');
+  db.prepare(
+    `INSERT INTO llm_logs(ts, conv_id, question, model, base_url, prompt_tokens, completion_tokens,
+      total_tokens, duration_ms, ok, error) VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+  ).run(row.ts, row.conv_id, row.question, row.model, row.base_url, row.prompt_tokens,
+    row.completion_tokens, row.total_tokens, row.duration_ms, row.ok, row.error);
+}
+
+/** 最近 N 条 LLM 调用记录（倒序） */
+export function listLlmLogs(limit = 100) {
+  const l = Math.max(1, Math.min(limit, 500));
+  if (useJson) return [...json.llmLogs].reverse().slice(0, l);
+  return db.prepare('SELECT * FROM llm_logs ORDER BY id DESC LIMIT ?').all(l);
+}
+
+export function resetMemory() {
+  if (useJson) {
+    json = { conversations: {}, facts: {}, toolLogs: [], llmLogs: [] };
+    persistJson();
+    return;
+  }
+  db.exec('DELETE FROM messages; DELETE FROM conversations; DELETE FROM memory_facts; DELETE FROM tool_logs; DELETE FROM llm_logs;');
 }
 
 export function storageMode(): string {

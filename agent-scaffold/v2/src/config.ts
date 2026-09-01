@@ -72,7 +72,12 @@ export function resolveUseMock(): { useMock: boolean; reason: 'explicit_env' | '
 }
 export const MAX_STEPS = parseInt(process.env.MAX_STEPS || '8', 10);
 export const TOOL_TIMEOUT = parseInt(process.env.TOOL_TIMEOUT || '10', 10);
-export const VERSION = '2.0.0';
+// 版本号运行时从 package.json 读取（build/ 上一级即项目根；asar 内 package.json 同样可读），避免改版忘改这里
+export const VERSION = (() => {
+  try {
+    return JSON.parse(require('fs').readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8')).version || '2.0.0';
+  } catch { return '2.0.0'; }
+})();
 
 export const IS_MAC = process.platform === 'darwin';
 export const IS_WIN = process.platform === 'win32';

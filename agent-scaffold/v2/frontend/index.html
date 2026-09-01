@@ -59,6 +59,23 @@
     #mask.show { display: block; }
     .toast { position: fixed; bottom: 70px; left: 50%; transform: translateX(-50%); background: #1c2230; border: 1px solid #2c3645; border-radius: 8px; padding: 10px 16px; font-size: 13px; display: none; z-index: 30; }
     .toast.show { display: block; }
+    /* ===== LLM 调用留痕 ===== */
+    .usage { color: #64748b; font-size: 12px; background: #12151c; border: 1px solid #232a36; border-radius: 6px; padding: 4px 10px; margin: 2px 0 8px; display: inline-block; }
+    .usage.err { color: #f87171; }
+    #llmModal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; z-index: 40; align-items: center; justify-content: center; }
+    #llmModal.show { display: flex; }
+    #llmModal .box { background: #161a22; border: 1px solid #2c3645; border-radius: 10px; width: 860px; max-width: 92vw; max-height: 80vh; display: flex; flex-direction: column; }
+    #llmModal .box h3 { margin: 0; padding: 14px 18px; border-bottom: 1px solid #232a36; font-size: 15px; display: flex; align-items: center; gap: 10px; }
+    #llmModal .box h3 span { flex: 1; }
+    #llmModal .box h3 button { background: #1f2733; color: #e6e6e6; border: 1px solid #2c3645; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+    #llmTableWrap { overflow: auto; padding: 10px 18px 16px; }
+    #llmTable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    #llmTable th, #llmTable td { border-bottom: 1px solid #232a36; padding: 7px 8px; text-align: left; white-space: nowrap; }
+    #llmTable td.wrap { white-space: normal; word-break: break-all; max-width: 260px; }
+    #llmTable th { color: #94a3b8; position: sticky; top: 0; background: #161a22; }
+    #llmTable .ok { color: #4ade80; }
+    #llmTable .fail { color: #f87171; }
+    #llmTable .url { color: #7dd3fc; }
   </style>
 </head>
 <body>
@@ -82,7 +99,8 @@
       <span class="badge" id="badgeTools">工具: —</span>
       <span class="badge" id="badgeBackend">后端: —</span>
       <span class="spacer"></span>
-      <button id="openSettings">⚙ 设置</button>
+    <button id="openLlmLogs">📊 调用记录</button>
+    <button id="openSettings">⚙ 设置</button>
     </header>
 
     <div id="log">正在连接后端…</div>
@@ -119,6 +137,17 @@
 
   <div class="toast" id="toast"></div>
 
+  <!-- LLM 调用记录弹窗 -->
+  <div id="llmModal">
+    <div class="box">
+      <h3>📊 LLM 调用记录 <span id="llmSummary" style="font-size:12px;color:#94a3b8;"></span><button id="llmRefresh">刷新</button><button id="llmClose">关闭</button></h3>
+      <div id="llmTableWrap"><table id="llmTable">
+        <thead><tr><th>时间</th><th>模型</th><th>模型地址</th><th>输入 tok</th><th>输出 tok</th><th>合计</th><th>耗时</th><th>状态</th><th class="wrap">提问</th></tr></thead>
+        <tbody id="llmRows"><tr><td colspan="9" style="color:#64748b">加载中…</td></tr></tbody>
+      </table></div>
+    </div>
+  </div>
+
   <script>
     const $ = (id) => document.getElementById(id);
     const log = $('log');
@@ -138,6 +167,56 @@
       log.appendChild(div);
       log.scrollTop = log.scrollHeight;
     }
+
+    // 单次 LLM 调用摘要条（模型 + 地址 + token 消耗 + 耗时）
+    function appendUsage(u) {
+      const div = document.createElement('div');
+      div.className = 'usage' + (u.ok === false ? ' err' : '');
+      const tok = (u.total_tokens != null)
+        ? '输入 ' + (u.prompt_tokens ?? '—') + ' + 输出 ' + (u.completion_tokens ?? '—') + ' = ' + u.total_tokens + ' tokens'
+        : 'token 用量未返回';
+      const dur = u.duration_ms != null ? (u.duration_ms / 1000).toFixed(1) + 's' : '';
+      div.textContent = '📊 ' + u.model + ' · ' + tok + ' · ' + dur;
+      div.title = '模型地址: ' + (u.base_url || '—');
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    // ===== 调用记录弹窗 =====
+    async function loadLlmLogs() {
+      const tb = $('llmRows');
+      try {
+        const r = await fetch('/api/llm/logs?limit=100');
+        const data = await r.json();
+        const logs = data.logs || [];
+        const totalTok = logs.reduce((s, l) => s + (l.total_tokens || 0), 0);
+        $('llmSummary').textContent = '最近 ' + logs.length + ' 次调用 · 合计 ' + totalTok.toLocaleString() + ' tokens';
+        if (!logs.length) { tb.innerHTML = '<tr><td colspan="9" style="color:#64748b">暂无调用记录</td></tr>'; return; }
+        tb.innerHTML = '';
+        for (const l of logs) {
+          const tr = document.createElement('tr');
+          const time = l.ts ? new Date(l.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+          const tok = l.total_tokens != null ? l.total_tokens : '—';
+          tr.innerHTML =
+            '<td>' + time + '</td>' +
+            '<td>' + (l.model || '—') + '</td>' +
+            '<td class="url">' + (l.base_url || '—') + '</td>' +
+            '<td>' + (l.prompt_tokens ?? '—') + '</td>' +
+            '<td>' + (l.completion_tokens ?? '—') + '</td>' +
+            '<td>' + tok + '</td>' +
+            '<td>' + ((l.duration_ms ?? 0) / 1000).toFixed(1) + 's</td>' +
+            '<td class="' + (l.ok ? 'ok' : 'fail') + '">' + (l.ok ? '✅' : '❌ ' + (l.error || '')) + '</td>' +
+            '<td class="wrap">' + (l.question || '') + '</td>';
+          tb.appendChild(tr);
+        }
+      } catch (e) {
+        tb.innerHTML = '<tr><td colspan="9" style="color:#f87171">加载失败: ' + e.message + '</td></tr>';
+      }
+    }
+    $('openLlmLogs').onclick = () => { $('llmModal').classList.add('show'); loadLlmLogs(); };
+    $('llmRefresh').onclick = loadLlmLogs;
+    $('llmClose').onclick = () => $('llmModal').classList.remove('show');
+    $('llmModal').onclick = (e) => { if (e.target === $('llmModal')) $('llmModal').classList.remove('show'); };
 
     function renderConv(conv, title) {
       const d = document.createElement('div');
@@ -255,6 +334,7 @@
             if (evt.type === 'tool_call') append('🔧 调用工具: ' + evt.name + ' ' + String(evt.args).slice(0, 200), 'tool');
             else if (evt.type === 'tool_result') append('   → ' + String(evt.result).slice(0, 600), 'res');
             else if (evt.type === 'token') { append(evt.text); assistantText += evt.text; }
+            else if (evt.type === 'llm_usage') appendUsage(evt);
             else if (evt.type === 'error') append('❌ ' + evt.text);
             else if (evt.type === 'done' && evt.note) append('（' + evt.note + '）');
           }

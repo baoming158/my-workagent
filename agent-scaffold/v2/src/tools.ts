@@ -149,22 +149,139 @@ registerTool({
 });
 
 // ---------------- 内置工具：launch_app ----------------
+/**
+ * Windows 解析策略（按序兜底，解决 `start 钉钉` 找不到中文应用名的根因）：
+ *  1) 目标本身是存在的路径（.exe/.lnk/目录）→ 直接 start
+ *  2) 开始菜单快捷方式搜索（ProgramData + %APPDATA%，.lnk 文件名包含关键字）
+ *  3) 注册表 App Paths（HKLM/HKCU，键名匹配 → 取默认值 exe 路径）
+ *  4) 兜底：老的 `cmd /c start "" <名>`（PATH/App Paths 内置应用，如 notepad/calc）
+ */
+const APP_ALIAS: Record<string, string[]> = {
+  '钉钉': ['dingtalk', 'ding'],
+  '微信': ['wechat', 'weixin'],
+  '飞书': ['feishu', 'lark'],
+  '腾讯会议': ['wemeet', 'tencent meeting'],
+  'QQ': ['qq'],
+  '计算器': ['calc'],
+  '记事本': ['notepad'],
+  '画图': ['mspaint'],
+  '浏览器': ['chrome', 'msedge'],
+};
+
+function walkLnks(dir: string, depth: number, out: string[], budget: { n: number }) {
+  if (depth < 0 || budget.n <= 0) return;
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (budget.n <= 0) return;
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      budget.n--;
+      walkLnks(full, depth - 1, out, budget);
+    } else if (e.name.toLowerCase().endsWith('.lnk')) {
+      out.push(full);
+      budget.n--;
+    }
+  }
+}
+
+async function searchStartMenu(keywords: string[]): Promise<string | null> {
+  const roots = [
+    'C:/ProgramData/Microsoft/Windows/Start Menu/Programs',
+    path.join(os.homedir(), 'AppData/Roaming/Microsoft/Windows/Start Menu/Programs'),
+  ];
+  const all: string[] = [];
+  const budget = { n: 3000 };
+  for (const r of roots) walkLnks(r, 5, all, budget);
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '');
+  const stems = all.map((p) => ({ p, stem: norm(path.basename(p, '.lnk')) }));
+  // 依次按「完全相等 → 前缀 → 包含」匹配，越靠前优先级越高
+  for (const kw of keywords) {
+    const k = norm(kw);
+    if (!k) continue;
+    for (const { p, stem } of stems) if (stem === k) return p;
+    for (const { p, stem } of stems) if (stem.startsWith(k)) return p;
+    for (const { p, stem } of stems) if (stem.includes(k) || k.includes(stem)) return p;
+  }
+  return null;
+}
+
+async function searchAppPaths(keywords: string[]): Promise<string | null> {
+  for (const kw of keywords) {
+    if (!kw) continue;
+    for (const hive of ['HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths', 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths']) {
+      try {
+        const { stdout } = await execFileAsync('reg', ['query', hive, '/f', kw, '/k'], { timeout: 4000 });
+        const keys = stdout.split('\n').map((l) => l.trim()).filter((l) => l.toLowerCase().endsWith('.exe'));
+        for (const key of keys.slice(0, 5)) {
+          try {
+            const detail = await execFileAsync('reg', ['query', key], { timeout: 4000 });
+            const m = detail.stdout.match(/REG_SZ\s+(\S+\.exe)/i);
+            if (m && fs.existsSync(m[1])) return m[1];
+            // 键名本身就是完整路径可执行
+            const exeName = key.replace(/^.*\\/, '').replace(/\\$/, '');
+            if (fs.existsSync('C:/Program Files/' + exeName) || fs.existsSync('C:/Program Files (x86)/' + exeName)) {
+              const cand = fs.existsSync('C:/Program Files/' + exeName) ? 'C:/Program Files/' + exeName : 'C:/Program Files (x86)/' + exeName;
+              return cand;
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function startViaCmd(target: string, cwdArg?: string): Promise<string> {
+  return new Promise((resolve) => {
+    const proc = spawn('cmd', ['/c', 'start', '', target], {
+      detached: true, stdio: 'ignore',
+      windowsVerbatimArguments: false,
+      cwd: cwdArg || undefined,
+    });
+    proc.on('error', (e) => resolve(`[启动失败] ${e.message}`));
+    // exit code 1 常见于 start 找不到目标；但 detached+ignore 下 close 事件可能不触发，统一 2.5s 后按已发起处理
+    let settled = false;
+    const ok = (msg: string) => { if (!settled) { settled = true; resolve(msg); } };
+    proc.on('close', (code) => ok(code === 0 ? `✅ 已启动: ${target}` : `❌ start 退出码 ${code}（未找到 "${target}"）`));
+    setTimeout(() => ok(`✅ 已发起启动: ${target}`), 2500);
+  });
+}
+
 registerTool({
   name: 'launch_app',
-  description: '在本地电脑上启动一个应用程序。name_or_path 可传应用名或完整路径。',
+  description: '在本地电脑上启动一个应用程序。name_or_path 可传应用名（支持中文如 钉钉/微信）或完整路径/exe/快捷方式路径。',
   parameters: {
     type: 'object',
-    properties: { name_or_path: { type: 'string', description: '应用名或路径，如 钉钉 / /Applications/WeChat.app' } },
+    properties: { name_or_path: { type: 'string', description: '应用名或路径，如 钉钉 / 微信 / D:/app/foo.exe' } },
     required: ['name_or_path'],
   },
   async run(args: any) {
     const target = (args?.name_or_path || '').trim();
     if (!target) return '[错误] 请提供应用名或路径';
-    const opener = IS_WIN ? 'start' : IS_MAC ? 'open' : 'xdg-open';
+
+    // 1) 本身就是存在的路径（含快捷方式）
+    const asPath = target.replace(/^["']|["']$/g, '');
+    if (fs.existsSync(asPath)) {
+      return startViaCmd(asPath);
+    }
+
+    if (IS_WIN) {
+      // 关键字组：原名 + 英文别名（如 钉钉 → dingtalk）
+      const keywords = [asPath, ...(APP_ALIAS[asPath] || [])];
+      // 2) 开始菜单快捷方式
+      const lnk = await searchStartMenu(keywords);
+      if (lnk) return startViaCmd(lnk);
+      // 3) 注册表 App Paths
+      const exe = await searchAppPaths(keywords.map((k) => k.toLowerCase()));
+      if (exe) return startViaCmd(exe);
+      // 4) 兜底 start（PATH 内置：notepad/calc/explorer 等）
+      return startViaCmd(asPath);
+    }
+
+    const opener = IS_MAC ? 'open' : 'xdg-open';
     return new Promise((resolve) => {
-      const proc = IS_WIN
-        ? spawn('cmd', ['/c', 'start', '', target], { detached: true, stdio: 'ignore' })
-        : spawn(opener, [target], { detached: true, stdio: 'ignore' });
+      const proc = spawn(opener, [target], { detached: true, stdio: 'ignore' });
       proc.on('error', (e) => resolve(`[启动失败] ${e.message}`));
       proc.on('close', () => resolve(`✅ 已启动: ${target}`));
     });

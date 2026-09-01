@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import { DEFAULT_BASE_URL, DEFAULT_MODEL, resolveUseMock } from '../config';
 import { getToolSchemas, executeTool, getTool } from '../skills';
-import { addMessage, getAllFacts } from '../memory';
+import { addMessage, getAllFacts, logLlmCall } from '../memory';
 
 const SYSTEM_PROMPT = `你是一个轻量 AI Agent 工作台的核心引擎。
 你可以直接用自然语言回答用户；当任务需要实时信息、计算或执行操作时，调用提供的工具（functions）。
@@ -24,8 +24,29 @@ function buildSystemPrompt(): string {
 }
 
 export interface AgentEvent {
-  type: 'token' | 'tool_call' | 'tool_result' | 'done' | 'error';
+  type: 'token' | 'tool_call' | 'tool_result' | 'llm_usage' | 'done' | 'error';
   [k: string]: any;
+}
+
+/** 记录一次 LLM 调用留痕：写 SQLite llm_logs，并返回 llm_usage 事件（由生成器 yield 给前端展示） */
+function recordUsage(
+  rec: {
+    conv_id: string; question: string; model: string; base_url: string;
+    prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null;
+    duration_ms: number; ok: boolean; error?: string;
+  }
+): AgentEvent {
+  try { logLlmCall(rec); } catch {}
+  return {
+    type: 'llm_usage',
+    model: rec.model,
+    base_url: rec.base_url,
+    prompt_tokens: rec.prompt_tokens ?? null,
+    completion_tokens: rec.completion_tokens ?? null,
+    total_tokens: rec.total_tokens ?? null,
+    duration_ms: Math.round(rec.duration_ms || 0),
+    ok: rec.ok,
+  };
 }
 
 function liveConfig() {
@@ -45,6 +66,12 @@ export async function* runAgent(
 ): AsyncGenerator<AgentEvent> {
   const cfg = liveConfig();
   if (cfg.useMock) {
+    const t0 = Date.now();
+    yield recordUsage({
+      conv_id: convId, question: message, model: 'mock（演示模式）', base_url: '—（本地内置，无网络调用）',
+      prompt_tokens: null, completion_tokens: null, total_tokens: null,
+      duration_ms: Date.now() - t0, ok: true,
+    });
     yield* mockRun(message);
     return;
   }
@@ -63,16 +90,47 @@ export async function* runAgent(
   const tools = getToolSchemas();
 
   for (let step = 0; step < cfg.maxSteps; step++) {
-    const stream = await client.chat.completions.create({
-      model: cfg.model,
-      messages,
-      tools: tools.length ? tools : undefined,
-      stream: true,
-      temperature: 0,
-    });
+    // stream_options.include_usage：让 OpenAI 兼容服务在流的最后一个 chunk 返回 token 用量。
+    // 个别 provider 不认识该参数会报 400 → 自动降级去掉重试一次。
+    let stream: any;
+    let withUsage = true;
+    const stepStart = Date.now();
+    try {
+      stream = await client.chat.completions.create({
+        model: cfg.model,
+        messages,
+        tools: tools.length ? tools : undefined,
+        stream: true,
+        temperature: 0,
+        stream_options: { include_usage: true },
+      } as any);
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      if (/stream_options|400/i.test(msg)) {
+        withUsage = false;
+        stream = await client.chat.completions.create({
+          model: cfg.model,
+          messages,
+          tools: tools.length ? tools : undefined,
+          stream: true,
+          temperature: 0,
+        });
+      } else {
+        // LLM 调用失败也留痕（含模型地址），便于排查网络/鉴权问题
+        yield recordUsage({
+          conv_id: convId, question: message, model: cfg.model, base_url: cfg.baseURL,
+          prompt_tokens: null, completion_tokens: null, total_tokens: null,
+          duration_ms: Date.now() - stepStart, ok: false, error: msg,
+        });
+        throw e;
+      }
+    }
     let content = '';
+    let usage: any = null;
     const calls: Record<number, { id: string; name: string; arguments: string }> = {};
     for await (const chunk of stream) {
+      const u = (chunk as any).usage;
+      if (u) usage = u;
       const delta = (chunk as any).choices?.[0]?.delta;
       if (!delta) continue;
       if (delta.content) content += delta.content;
@@ -84,6 +142,14 @@ export async function* runAgent(
         if (tc.function?.arguments) calls[i].arguments += tc.function.arguments;
       }
     }
+    // 每次 LLM 调用留痕：模型地址 + token 消耗（usage 为 null 表示 provider 流式未回用量）
+    yield recordUsage({
+      conv_id: convId, question: message, model: cfg.model, base_url: cfg.baseURL,
+      prompt_tokens: usage?.prompt_tokens ?? null,
+      completion_tokens: usage?.completion_tokens ?? null,
+      total_tokens: usage?.total_tokens ?? null,
+      duration_ms: Date.now() - stepStart, ok: true,
+    });
 
     if (Object.keys(calls).length) {
       const toolCallsArr: any[] = [];

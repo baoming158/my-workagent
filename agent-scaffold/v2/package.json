@@ -1,6 +1,6 @@
 {
   "name": "mini-agent-workbench-v2",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "author": "MiniAgent Team",
   "description": "Mini Agent Workbench V2 - WorkBuddy 同款架构（Electron + Node 后端 + OpenAI 兼容引擎 + MCP/Skill 可插拔 + SQLite 记忆）",

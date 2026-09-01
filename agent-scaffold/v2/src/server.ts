@@ -6,7 +6,7 @@ import * as net from 'net';
 import {
   DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock,
 } from './config';
-import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode, orphanUserCutIndex, deleteMessagesFrom } from './memory';
+import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode, orphanUserCutIndex, deleteMessagesFrom, listLlmLogs } from './memory';
 import { runAgent } from './agent/engine';
 import { listTools } from './skills';
 
@@ -165,6 +165,12 @@ export async function startServer(): Promise<http.Server> {
 
   app.get('/api/memory/conv/:id', (req, res) => {
     res.json({ ok: true, conv_id: req.params.id, messages: getConversationMessages(req.params.id) });
+  });
+
+  // LLM 调用留痕列表（模型地址 + token 消耗），?limit=N 控制条数，默认 100
+  app.get('/api/llm/logs', (req, res) => {
+    const limit = parseInt(String(req.query.limit || '100'), 10) || 100;
+    res.json({ ok: true, logs: listLlmLogs(limit) });
   });
 
   app.post('/api/memory/reset', (_req, res) => {
