@@ -98,6 +98,7 @@
       <span class="badge" id="badgeMode" style="display:none">—</span>
       <span class="badge" id="badgeTools">工具: —</span>
       <span class="badge" id="badgeBackend">后端: —</span>
+      <span class="badge" id="badgeWorkdir" title="点击选择工作目录（写代码/生成项目时文件的根目录）" style="cursor:pointer">📁 —</span>
       <span class="spacer"></span>
     <button id="openLlmLogs">📊 调用记录</button>
     <button id="openSettings">⚙ 设置</button>
@@ -106,7 +107,7 @@
     <div id="log">正在连接后端…</div>
 
     <footer>
-      <input id="input" placeholder="试着问：现在几点了 / 列出桌面文件 / 北京天气怎么样 / 演示工具" />
+      <input id="input" placeholder="试着问：在工作目录生成一个待办清单网页 / 打开钉钉 / 关闭钉钉 / 现在几点了" />
       <button id="send">发送</button>
     </footer>
   </div>
@@ -214,6 +215,30 @@
       }
     }
     $('openLlmLogs').onclick = () => { $('llmModal').classList.add('show'); loadLlmLogs(); };
+
+    // ===== 工作目录（WorkBuddy 式 coding 根目录）=====
+    async function pickWorkDir() {
+      let p = null;
+      try {
+        const r = await fetch('/api/pick-dir');
+        const d = await r.json();
+        if (d.ok) p = d.path;
+        else if (d.canceled) return;
+      } catch {}
+      if (!p) {
+        p = prompt('输入工作目录绝对路径（如 D:/projects/demo）:', '');
+        if (!p) return;
+      }
+      try {
+        const r2 = await fetch('/api/workdir', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
+        const d2 = await r2.json();
+        if (d2.ok) {
+          loadInfo();
+          toast('✅ ' + d2.message);
+        } else toast('❌ ' + d2.message);
+      } catch (e) { toast('❌ 设置失败: ' + e.message); }
+    }
+    $('badgeWorkdir').onclick = pickWorkDir;
     $('llmRefresh').onclick = loadLlmLogs;
     $('llmClose').onclick = () => $('llmModal').classList.remove('show');
     $('llmModal').onclick = (e) => { if (e.target === $('llmModal')) $('llmModal').classList.remove('show'); };
@@ -270,6 +295,11 @@
         const info = await r.json();
         $('versionBadge').textContent = 'v' + info.version;
         $('badgeBackend').textContent = '后端: ' + info.backend_url;
+        if (info.work_dir) {
+          const wd = info.work_dir.replace(/\\/g, '/');
+          $('badgeWorkdir').textContent = '📁 ' + (wd.length > 28 ? '…' + wd.slice(-27) : wd);
+          $('badgeWorkdir').title = '工作目录: ' + info.work_dir + '\n点击可切换（写代码/生成项目时文件的根目录）';
+        }
         // 模式徽标：mock=橙「演示模式」，真实=绿「API ✓」
         const modeBadge = $('badgeMode');
         if (info.use_mock) {

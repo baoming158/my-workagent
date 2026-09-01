@@ -10,6 +10,12 @@ import { logTool } from './memory';
 const execFileAsync = promisify(execFile);
 
 // ---------------- 路径别名解析（类 WorkBuddy 的基础本地能力） ----------------
+/** 当前工作目录（WorkBuddy 式 coding 根目录）：.env 的 WORK_DIR，缺省用户主目录 */
+export function getWorkDir(): string {
+  const w = (process.env.WORK_DIR || '').trim();
+  return w || os.homedir();
+}
+
 function resolvePath(p: string): string {
   if (!p) return p;
   const s = p.trim().replace(/^["']|["']$/g, '');
@@ -21,9 +27,12 @@ function resolvePath(p: string): string {
     downloads: path.join(home, 'Downloads'),
     文档: path.join(home, 'Documents'),
     documents: path.join(home, 'Documents'),
+    工作目录: getWorkDir(),
+    workdir: getWorkDir(),
   };
   if (aliases[s.toLowerCase()] !== undefined) return aliases[s.toLowerCase()];
-  return path.resolve(s).replace(/\\/g, '/');
+  // 相对路径基于工作目录（coding 场景：LLM 写相对路径即落在工作目录内）
+  return path.resolve(getWorkDir(), s).replace(/\\/g, '/');
 }
 
 // ---------------- 内置工具：get_current_time ----------------
@@ -145,6 +154,90 @@ registerTool({
     } catch (e: any) {
       return `[错误] 读取失败: ${e.message}`;
     }
+  },
+});
+
+// ---------------- 内置工具：set_work_dir（WorkBuddy 式工作目录切换） ----------------
+registerTool({
+  name: 'set_work_dir',
+  description: '设置/切换当前工作目录（后续相对路径的根目录）。path 必填，目录不存在会自动创建。',
+  parameters: {
+    type: 'object',
+    properties: { path: { type: 'string', description: '目录绝对路径，如 D:/projects/demo' } },
+    required: ['path'],
+  },
+  async run(args: any) {
+    const p = (args?.path || '').trim();
+    if (!p) return '[错误] 请提供目录路径';
+    const resolved = path.resolve(p);
+    try {
+      fs.mkdirSync(resolved, { recursive: true });
+    } catch (e: any) {
+      return `[错误] 目录创建失败: ${e.message}`;
+    }
+    if (!fs.statSync(resolved).isDirectory()) return `[错误] 不是目录: ${resolved}`;
+    process.env.WORK_DIR = resolved.replace(/\\/g, '/');
+    return `✅ 工作目录已切换为: ${getWorkDir()}`;
+  },
+});
+
+// ---------------- 内置工具：write_file（coding 核心：写/建文件） ----------------
+registerTool({
+  name: 'write_file',
+  description: '将文本内容写入文件（覆盖式）。path 相对路径基于当前工作目录；父目录不存在自动创建。用于生成代码项目/配置文件/文档。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: '文件路径（相对工作目录或绝对路径），如 src/index.js' },
+      content: { type: 'string', description: '完整文件内容（UTF-8 文本）' },
+    },
+    required: ['path', 'content'],
+  },
+  async run(args: any) {
+    const p = (args?.path || '').trim();
+    const content = args?.content ?? '';
+    if (!p) return '[错误] 请提供文件路径';
+    const full = resolvePath(p);
+    try {
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf-8');
+      const lines = content.split('\n').length;
+      return `✅ 已写入 ${full}（${content.length} 字符 / ${lines} 行）`;
+    } catch (e: any) {
+      return `[错误] 写入失败: ${e.message}`;
+    }
+  },
+});
+
+// ---------------- 内置工具：run_command（coding 闭环：构建/运行/测试） ----------------
+registerTool({
+  name: 'run_command',
+  description: '在当前工作目录执行一条系统命令（Windows 为 cmd /c）并返回输出。用于 npm install、node xxx.js、dir 等；timeout_seconds 默认 60，上限 300。',
+  parameters: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: '要执行的命令，如 npm install / node app.js' },
+      timeout_seconds: { type: 'integer', description: '超时秒数，默认 60，上限 300' },
+    },
+    required: ['command'],
+  },
+  async run(args: any) {
+    const cmd = (args?.command || '').trim();
+    if (!cmd) return '[错误] 请提供命令';
+    const timeout = Math.min(Math.max(parseInt(args?.timeout_seconds || 60, 10) || 60, 1), 300) * 1000;
+    return new Promise((resolve) => {
+      const proc = IS_WIN
+        ? spawn('cmd', ['/c', cmd], { cwd: getWorkDir(), timeout })
+        : spawn('sh', ['-c', cmd], { cwd: getWorkDir(), timeout });
+      let out = '', err = '';
+      proc.stdout?.on('data', (d) => (out += d));
+      proc.stderr?.on('data', (d) => (err += d));
+      proc.on('error', (e) => resolve(`[执行失败] ${e.message}`));
+      proc.on('close', (code) => {
+        const body = (out + (err ? '\n[stderr]\n' + err : '')).trim().slice(0, 4000) || '[无输出]';
+        resolve(`$ ${cmd}\n(cwd: ${getWorkDir()})\nexit=${code}\n${body}`);
+      });
+    });
   },
 });
 
@@ -341,32 +434,104 @@ registerTool({
 });
 
 // ---------------- 内置工具：kill_process（通用关闭） ----------------
+/**
+ * 根因背景：`taskkill /IM 钉钉` 只认进程映像名（真实是 DingTalk.exe / idea64.exe），中文必失败。
+ * 解析策略：① tasklist 枚举进程，映像名/窗口标题按关键字（含别名表）模糊匹配 → 按 PID taskkill /F /T；
+ *          ② 兜底老行为 taskkill /IM（用户直接传 DingTalk.exe 这类映像名时最快）。
+ */
+const KILL_ALIAS: Record<string, string[]> = {
+  '钉钉': ['dingtalk', 'ding'],
+  '微信': ['wechat', 'weixin'],
+  '飞书': ['feishu', 'lark'],
+  '腾讯会议': ['wemeet'],
+  'IDEA': ['idea64', 'idea'],
+  'PyCharm': ['pycharm64', 'pycharm'],
+  'VSCode': ['code'],
+  '记事本': ['notepad'],
+  '计算器': ['calculator', 'calc'],
+};
+
+function parseTasklistCsv(stdout: string): { name: string; pid: string; title: string }[] {
+  const rows: { name: string; pid: string; title: string }[] = [];
+  for (const line of stdout.split('\n')) {
+    const m = line.match(/^"([^"]+)","(\d+)"/);
+    if (!m) continue;
+    const rest = line.split('","');
+    const title = rest.length >= 9 ? rest[rest.length - 1].replace(/"\s*$/, '') : '';
+    rows.push({ name: m[1], pid: m[2], title });
+  }
+  return rows;
+}
+
 registerTool({
   name: 'kill_process',
-  description: '关闭/终止本地匹配名称的进程或服务（通用）。name 可传进程名/命令行关键字/窗口标题/服务名。',
+  description: '关闭/终止本地匹配名称的应用或进程（支持中文名如 钉钉/IDEA/微信，也支持进程映像名如 DingTalk.exe）。',
   parameters: {
     type: 'object',
     properties: {
-      name: { type: 'string', description: '要关闭的进程/服务名或关键字' },
-      force: { type: 'boolean', description: '是否强制终止（含进程树），默认 false' },
+      name: { type: 'string', description: '要关闭的应用名（中文或英文）或进程名' },
     },
     required: ['name'],
   },
   async run(args: any) {
     const term = (args?.name || '').trim();
-    if (!term) return '[错误] 请提供要关闭的进程/服务名';
-    return new Promise((resolve) => {
-      const sig = args?.force ? '-9' : '-15';
-      const proc = IS_WIN
-        ? spawn('taskkill', [args?.force ? '/F' : '/T', '/IM', term], { stdio: 'ignore' })
-        : spawn('pkill', [sig, '-f', term], { stdio: 'ignore' });
-      proc.on('error', (e) => resolve(`[执行失败] ${e.message}`));
-      proc.on('close', (code: number) => resolve(code === 0 ? `🔪 已终止匹配 "${term}" 的进程` : `🔍 未找到匹配 "${term}" 的进程`));
+    if (!term) return '[错误] 请提供要关闭的应用/进程名';
+    if (!IS_WIN) {
+      return new Promise((resolve) => {
+        const proc = spawn('pkill', ['-f', term], { stdio: 'ignore' });
+        proc.on('error', (e) => resolve(`[执行失败] ${e.message}`));
+        proc.on('close', (code) => resolve(code === 0 ? `🔪 已终止匹配 "${term}" 的进程` : `🔍 未找到匹配 "${term}" 的进程`));
+      });
+    }
+
+    const keywords = [term.toLowerCase(), ...(KILL_ALIAS[term] || KILL_ALIAS[term.toLowerCase()] || [])]
+      .map((k) => k.toLowerCase().replace(/\.exe$/, ''))
+      .filter(Boolean);
+    const uniqKw = [...new Set(keywords)];
+
+    const killPid = (pid: string) => new Promise<boolean>((resolve) => {
+      const proc = spawn('taskkill', ['/F', '/T', '/PID', pid], { stdio: 'ignore' });
+      proc.on('error', () => resolve(false));
+      proc.on('close', (code) => resolve(code === 0));
     });
+
+    // ① 进程映像名 / 窗口标题 模糊匹配（tasklist /V 带窗口标题）
+    let listed: { name: string; pid: string; title: string }[] = [];
+    try {
+      const { stdout } = await execFileAsync('tasklist', ['/V', '/FO', 'CSV', '/NH'], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
+      listed = parseTasklistCsv(stdout);
+    } catch {}
+    const hit = listed.filter((r) => {
+      const n = r.name.toLowerCase().replace(/\.exe$/, '');
+      const t = r.title.toLowerCase();
+      return uniqKw.some((k) => n.includes(k) || (t && t.includes(k)));
+    });
+    // 防误杀：绝不匹配自身与宿主
+    const selfNames = ['miniagentworkbenchv2', 'miniagentworkbench', 'electron'];
+    const targets = hit.filter((r) => !selfNames.some((s) => r.name.toLowerCase().includes(s)));
+
+    if (targets.length) {
+      const results = await Promise.all(targets.map((t) => killPid(t.pid).then((ok) => ({ name: t.name, pid: t.pid, ok }))));
+      const okList = results.filter((r) => r.ok);
+      if (okList.length) {
+        return `🔪 已关闭 ${okList.length} 个进程: ` + okList.map((r) => `${r.name}(PID ${r.pid})`).join(', ');
+      }
+      return `❌ 匹配到 ${targets.length} 个进程但终止失败（可能需要管理员权限）`;
+    }
+
+    // ② 兜底：直接当映像名杀（用户传 DingTalk.exe 的情况）
+    const imName = /\.[Ee][Xx][Ee]$/.test(term) ? term : term + '.exe';
+    const r2 = await new Promise<number>((resolve) => {
+      const proc = spawn('taskkill', ['/F', '/T', '/IM', imName], { stdio: 'ignore' });
+      proc.on('error', () => resolve(1));
+      proc.on('close', (code) => resolve(code ?? 1));
+    });
+    if (r2 === 0) return `🔪 已终止映像 "${imName}" 的所有进程`;
+    return `🔍 未找到匹配 "${term}" 的进程（真实进程名可能是英文名，如 钉钉=DingTalk.exe、IDEA=idea64.exe）`;
   },
 });
 
 export const BUILTIN_TOOL_NAMES = [
-  'get_current_time', 'run_python', 'list_directory', 'read_file',
-  'launch_app', 'open_and_screenshot', 'screenshot', 'kill_process',
+  'get_current_time', 'run_python', 'list_directory', 'read_file', 'write_file',
+  'run_command', 'set_work_dir', 'launch_app', 'open_and_screenshot', 'screenshot', 'kill_process',
 ];

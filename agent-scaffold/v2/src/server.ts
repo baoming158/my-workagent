@@ -9,6 +9,7 @@ import {
 import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode, orphanUserCutIndex, deleteMessagesFrom, listLlmLogs } from './memory';
 import { runAgent } from './agent/engine';
 import { listTools } from './skills';
+import { getWorkDir } from './tools';
 
 /** /chat 单次请求总超时（毫秒）：超时后强制 emit error 并结束流 */
 const TOTAL_TIMEOUT_MS = parseInt(process.env.CHAT_TIMEOUT_MS || '120000', 10);
@@ -84,13 +85,54 @@ export async function startServer(): Promise<http.Server> {
       default_model: DEFAULT_MODEL,
       storage_mode: storageMode(),
       env_path: ENV_PATH,
+      work_dir: getWorkDir(),
       max_steps: parseInt(process.env.MAX_STEPS || '8', 10),
       tools: listTools(),
     });
   });
 
-  app.post('/api/config', (req, res) => {
-    const body = req.body || {};
+  // Electron 原生「选择文件夹」对话框（纯 node 环境无 dialog 时返回 ok:false，前端回退手输）
+  app.get('/api/pick-dir', async (_req, res) => {
+    try {
+      const electron = require('electron');
+      const dialog = electron?.dialog;
+      if (!dialog) return res.json({ ok: false, message: '当前运行环境无原生对话框，请手动输入路径' });
+      const { BrowserWindow } = electron;
+      const win = BrowserWindow?.getAllWindows?.()[0];
+      const r = win
+        ? await dialog.showOpenDialog(win, { title: '选择工作目录', properties: ['openDirectory', 'createDirectory'] })
+        : await dialog.showOpenDialog({ title: '选择工作目录', properties: ['openDirectory', 'createDirectory'] });
+      if (r.canceled || !r.filePaths?.length) return res.json({ ok: false, canceled: true });
+      res.json({ ok: true, path: r.filePaths[0] });
+    } catch (e: any) {
+      res.json({ ok: false, message: String(e?.message || e) });
+    }
+  });
+
+  // 设置工作目录：校验/自动创建 → 热更新 process.env.WORK_DIR → 持久化到 .env
+  app.post('/api/workdir', (req, res) => {
+    const p = String(req.body?.path || '').trim();
+    if (!p) return res.json({ ok: false, message: '路径为空' });
+    let resolved: string;
+    try { resolved = path.resolve(p); } catch { return res.json({ ok: false, message: '路径非法' }); }
+    try {
+      fs.mkdirSync(resolved, { recursive: true });
+      if (!fs.statSync(resolved).isDirectory()) throw new Error('不是目录');
+    } catch (e: any) {
+      return res.json({ ok: false, message: '目录不可用: ' + (e?.message || e) });
+    }
+    process.env.WORK_DIR = resolved.replace(/\\/g, '/');
+    let persisted = false;
+    try {
+      const values = parseEnvFile(ENV_PATH);
+      values.WORK_DIR = process.env.WORK_DIR!;
+      writeEnvFile(values);
+      persisted = true;
+    } catch {}
+    res.json({ ok: true, work_dir: getWorkDir(), message: persisted ? '工作目录已更新并持久化' : '工作目录已更新（本次运行生效）' });
+  });
+
+  app.post('/api/config', (req, res) => {    const body = req.body || {};
     const values = parseEnvFile(ENV_PATH);
     if (body.api_key !== undefined) values.OPENAI_API_KEY = body.api_key === '' ? '' : body.api_key;
     if (body.base_url !== undefined) values.OPENAI_BASE_URL = body.base_url;

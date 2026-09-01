@@ -2,6 +2,7 @@ import OpenAI from 'openai';
 import { DEFAULT_BASE_URL, DEFAULT_MODEL, resolveUseMock } from '../config';
 import { getToolSchemas, executeTool, getTool } from '../skills';
 import { addMessage, getAllFacts, logLlmCall } from '../memory';
+import { getWorkDir } from '../tools';
 
 const SYSTEM_PROMPT = `你是一个轻量 AI Agent 工作台的核心引擎。
 你可以直接用自然语言回答用户；当任务需要实时信息、计算或执行操作时，调用提供的工具（functions）。
@@ -9,18 +10,25 @@ const SYSTEM_PROMPT = `你是一个轻量 AI Agent 工作台的核心引擎。
 启动应用/文件操作的硬性分流规则：
 1) 「打开/启动/拉起 X 应用」→ 调用 launch_app 或 open_and_screenshot；绝对不要用 list_directory 实现「打开应用」。
 2) 「列桌面/下载文件」「看看 D 盘下」→ 用 list_directory。
-3) 「关闭/停止 X 进程或服务」→ 用 kill_process。
+3) 「关闭/停止 X 应用或进程」→ 用 kill_process（支持中文名，如 钉钉/IDEA）。
 4) 「截图」→ 用 screenshot。
-5) 计算/数据处理 → 用 run_python。`;
+5) 计算/数据处理 → 用 run_python。
+
+编码能力（WorkBuddy 式 coding）：
+- 用户要求写代码/生成项目/建网站/做脚本时：先给出简短方案与文件结构（1-3 行），然后用 write_file 逐个创建文件（相对路径基于当前工作目录），最后可用 run_command 执行安装/运行/测试命令并根据输出修复错误，直到可用。
+- 「把工作目录切到 X」→ 用 set_work_dir。
+- 读取用户代码用 read_file，浏览项目结构用 list_directory。
+- 写文件时给完整文件内容，不要写占位省略；一个文件一次 write_file 调用。`;
 
 /** 组装 System Prompt：长期记忆（memory_facts）动态注入，让持久记忆真正影响对话 */
 function buildSystemPrompt(): string {
   const facts = getAllFacts();
-  if (!facts.length) return SYSTEM_PROMPT;
+  const wd = `\n\n[当前工作目录] ${getWorkDir()}（write_file/run_command/list_directory 的相对路径都基于它）`;
+  if (!facts.length) return SYSTEM_PROMPT + wd;
   const block = facts
     .map((f) => `- ${f.key}: ${f.value}`)
     .join('\n');
-  return SYSTEM_PROMPT + `\n\n[长期记忆] 以下是你已经记住的关于用户的事实，直接利用，不要重复询问：\n${block}`;
+  return SYSTEM_PROMPT + wd + `\n\n[长期记忆] 以下是你已经记住的关于用户的事实，直接利用，不要重复询问：\n${block}`;
 }
 
 export interface AgentEvent {
@@ -209,6 +217,15 @@ async function* mockRun(message: string): AsyncGenerator<AgentEvent> {
     yield { type: 'tool_call', name: 'kill_process', args: JSON.stringify({ name: target }) };
     yield { type: 'tool_result', name: 'kill_process', result: r };
     yield { type: 'token', text: `${r}\n` };
+  } else if (msg.includes('代码') || msg.includes('项目') || msg.includes('生成')) {
+    // Mock coding 演示：在工作目录生成一个可直接打开的 demo 页面（真实引擎会用 write_file 多文件生成）
+    const r = await executeTool('write_file', {
+      path: 'mock-demo/index.html',
+      content: '<!DOCTYPE html>\n<html lang="zh-CN">\n<head><meta charset="UTF-8"><title>Mock Demo</title></head>\n<body style="font-family:sans-serif;text-align:center;padding-top:80px">\n  <h1>Hello from MiniAgentWorkbench V2</h1>\n  <p>演示模式生成的示例页面，配置 API Key 后可生成完整代码项目。</p>\n</body>\n</html>\n',
+    });
+    yield { type: 'tool_call', name: 'write_file', args: '{"path":"mock-demo/index.html"}' };
+    yield { type: 'tool_result', name: 'write_file', result: r };
+    yield { type: 'token', text: `（演示模式）已在工作目录生成示例项目：\n${r}\n配置 API Key 后，我可以在工作目录生成完整的代码项目（多文件 + 依赖安装 + 运行调试）。\n` };
   } else if (msg.includes('天气')) {
     // MCP 演示：demo_weather 已注册则调用，否则回退提示
     const { executeTool, getTool } = await import('../skills');
