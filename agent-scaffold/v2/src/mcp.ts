@@ -27,12 +27,19 @@ class McpClient {
   private toolList: { name: string; description: string; inputSchema: any }[] = [];
 
   constructor(cfg: McpServerCfg) {
-    this.proc = spawn(cfg.command, cfg.args || [], {
+    // command 为 "node" 时用当前进程的可执行文件（不依赖 PATH，Electron 打包后同样成立）
+    const bin = cfg.command === 'node' ? process.execPath : cfg.command;
+    this.proc = spawn(bin, cfg.args || [], {
       env: { ...process.env, ...(cfg.env || {}) },
-      stdio: ['pipe', 'pipe', 'ignore'],
+      // 注意：第三个 'pipe' 而非 'ignore' —— stderr 必须保留为流，否则 proc.stderr 为 null，
+      // 下面 .on('data') 会抛 "Cannot read properties of null"
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.proc.stdout.on('data', (d) => this.onData(d.toString()));
-    this.proc.stderr.on('data', () => {});
+    // 保留 stderr 便于排查远端 server 报错（如 node 崩溃堆栈）
+    this.proc.stderr.on('data', (d) => console.warn(`[mcp] stderr: ${d.toString().trim()}`));
+    // 二进制不存在 / 启动即崩：不监听 error 会触发 unhandled 'error' 使宿主进程崩溃
+    this.proc.on('error', (e: any) => console.warn(`[mcp] 子进程启动失败: ${bin} ->`, e?.message || e));
   }
 
   private onData(chunk: string) {
@@ -53,10 +60,18 @@ class McpClient {
     }
   }
 
-  private request(method: string, params: any): Promise<any> {
+  private request(method: string, params: any, timeout = 15000): Promise<any> {
     const id = nextId();
-    return new Promise((resolve) => {
-      this.pending.set(id, resolve);
+    return new Promise((resolve, reject) => {
+      // 超时兜底：server 挂死 / 协议不匹配时不能永久 pending
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP 请求超时(${timeout / 1000}s): ${method}`));
+      }, timeout);
+      this.pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
       this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   }
@@ -96,14 +111,12 @@ export function loadMcpServers(configPath?: string) {
     try {
       const client = new McpClient(sc as McpServerCfg);
       client.init().then(() => {
-        registerTool;
-        registerTool.length; // noop ref
         const tools = client.getTools();
         for (const t of tools) registerTool(t);
-        console.log(`[mcp] 已连接 ${name}，注册 ${tools.length} 个工具`);
-      }).catch((e) => console.warn(`[mcp] ${name} 初始化失败:`, e?.message || e));
+        console.log(`[mcp] ✅ 已连接 "${name}"，注册 ${tools.length} 个工具: ${tools.map((t) => t.name).join(', ')}`);
+      }).catch((e) => console.warn(`[mcp] ✗ "${name}" 初始化失败:`, e?.message || e));
     } catch (e: any) {
-      console.warn(`[mcp] ${name} 启动失败:`, e?.message || e);
+      console.warn(`[mcp] ✗ "${name}" 启动失败:`, e?.message || e);
     }
   }
 }

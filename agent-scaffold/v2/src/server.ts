@@ -6,7 +6,7 @@ import * as net from 'net';
 import {
   DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey,
 } from './config';
-import { initMemory, ensureConversation, addMessage, getRecentHistory, listConversations, resetMemory, storageMode } from './memory';
+import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode } from './memory';
 import { runAgent } from './agent/engine';
 import { listTools } from './skills';
 
@@ -110,6 +110,8 @@ export async function startServer(): Promise<http.Server> {
     const message = req.body?.message || '';
     const convId = req.body?.conv_id || 'default';
     ensureConversation(convId);
+    // 首条消息自动命名会话（对标 WorkBuddy 会话列表）
+    renameConversation(convId, message.replace(/\s+/g, ' ').slice(0, 24));
     addMessage(convId, 'user', message);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -145,7 +147,11 @@ export async function startServer(): Promise<http.Server> {
   });
 
   app.get('/api/memory', (_req, res) => {
-    res.json({ ok: true, conversations: listConversations(), storage_mode: storageMode() });
+    res.json({ ok: true, conversations: listConversations(), facts: getAllFacts(), storage_mode: storageMode() });
+  });
+
+  app.get('/api/memory/conv/:id', (req, res) => {
+    res.json({ ok: true, conv_id: req.params.id, messages: getConversationMessages(req.params.id) });
   });
 
   app.post('/api/memory/reset', (_req, res) => {

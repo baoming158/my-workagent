@@ -67,6 +67,23 @@ export function ensureConversation(id: string, title = '') {
   db.prepare('INSERT OR IGNORE INTO conversations(id, title, created_at) VALUES(?,?,?)').run(id, title, Date.now());
 }
 
+/** 会话标题为空时才补标题（首条消息前 N 字自动命名，对标 WorkBuddy 会话列表） */
+export function renameConversation(id: string, title: string) {
+  if (useJson) {
+    if (json.conversations[id] && !json.conversations[id].title) {
+      json.conversations[id].title = title;
+      persistJson();
+    }
+    return;
+  }
+  db.prepare("UPDATE conversations SET title=? WHERE id=? AND (title IS NULL OR title='')").run(title, id);
+}
+
+export function getConversationMessages(convId: string): { role: string; content: string; ts: number }[] {
+  if (useJson) return (json.conversations[convId]?.messages || []).map((x: any) => ({ role: x.role, content: x.content, ts: x.ts }));
+  return db.prepare('SELECT role, content, ts FROM messages WHERE conv_id=? ORDER BY id').all(convId);
+}
+
 export function addMessage(convId: string, role: string, content: string) {
   if (useJson) {
     if (!json.conversations[convId]) ensureConversation(convId);
@@ -101,6 +118,12 @@ export function getFact(key: string): string | null {
   if (useJson) return json.facts[key]?.value ?? null;
   const row = db.prepare('SELECT value FROM memory_facts WHERE key=?').get(key);
   return row ? row.value : null;
+}
+
+/** 全部长期事实（注入 System Prompt 用，让记忆真正影响对话） */
+export function getAllFacts(): { key: string; value: string; updated_at: number }[] {
+  if (useJson) return Object.entries(json.facts).map(([key, f]: any) => ({ key, value: f.value, updated_at: f.updated_at }));
+  return db.prepare('SELECT key, value, updated_at FROM memory_facts ORDER BY updated_at DESC').all();
 }
 
 export function logTool(tool: string, args: any, result: string, ok: boolean) {

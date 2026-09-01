@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import { DEFAULT_BASE_URL, DEFAULT_MODEL } from '../config';
 import { getToolSchemas, executeTool, getTool } from '../skills';
-import { addMessage } from '../memory';
+import { addMessage, getAllFacts } from '../memory';
 
 const SYSTEM_PROMPT = `你是一个轻量 AI Agent 工作台的核心引擎。
 你可以直接用自然语言回答用户；当任务需要实时信息、计算或执行操作时，调用提供的工具（functions）。
@@ -12,6 +12,16 @@ const SYSTEM_PROMPT = `你是一个轻量 AI Agent 工作台的核心引擎。
 3) 「关闭/停止 X 进程或服务」→ 用 kill_process。
 4) 「截图」→ 用 screenshot。
 5) 计算/数据处理 → 用 run_python。`;
+
+/** 组装 System Prompt：长期记忆（memory_facts）动态注入，让持久记忆真正影响对话 */
+function buildSystemPrompt(): string {
+  const facts = getAllFacts();
+  if (!facts.length) return SYSTEM_PROMPT;
+  const block = facts
+    .map((f) => `- ${f.key}: ${f.value}`)
+    .join('\n');
+  return SYSTEM_PROMPT + `\n\n[长期记忆] 以下是你已经记住的关于用户的事实，直接利用，不要重复询问：\n${block}`;
+}
 
 export interface AgentEvent {
   type: 'token' | 'tool_call' | 'tool_result' | 'done' | 'error';
@@ -44,7 +54,7 @@ export async function* runAgent(
   }
 
   const messages: any[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: buildSystemPrompt() },
     ...history.map((h) => ({ role: h.role, content: h.content })),
     { role: 'user', content: message },
   ];
@@ -121,6 +131,41 @@ async function* mockRun(message: string): AsyncGenerator<AgentEvent> {
     const r = await executeTool('kill_process', { name: target });
     yield { type: 'tool_call', name: 'kill_process', args: JSON.stringify({ name: target }) };
     yield { type: 'tool_result', name: 'kill_process', result: r };
+    yield { type: 'token', text: `${r}\n` };
+  } else if (msg.includes('天气')) {
+    // MCP 演示：demo_weather 已注册则调用，否则回退提示
+    const { executeTool, getTool } = await import('../skills');
+    const city = message.replace(/天气|怎么样|查询|帮我|demo/g, '').trim() || '北京';
+    if (getTool('demo_weather')) {
+      const r = await executeTool('demo_weather', { city });
+      yield { type: 'tool_call', name: 'demo_weather', args: JSON.stringify({ city }) };
+      yield { type: 'tool_result', name: 'demo_weather', result: r };
+      yield { type: 'token', text: `${r}\n` };
+    } else {
+      yield { type: 'token', text: `（未配置 MCP demo server，无法查询天气。可在 v2/.mcp.json 启用后重启体验）\n` };
+    }
+  } else if (msg.includes('计算') || /[0-9+\-*/(]/.test(message)) {
+    // MCP 演示：demo_calc 已注册则调用，否则回退 run_python 计算
+    const { executeTool, getTool } = await import('../skills');
+    const expr = message.replace(/计算|算一下|帮我|结果|等于|demo/g, '').trim();
+    if (getTool('demo_calc')) {
+      const r = await executeTool('demo_calc', { expr: expr || '1+2*3' });
+      yield { type: 'tool_call', name: 'demo_calc', args: JSON.stringify({ expr: expr || '1+2*3' }) };
+      yield { type: 'tool_result', name: 'demo_calc', result: r };
+      yield { type: 'token', text: `${r}\n` };
+    } else {
+      const code = `print(${expr || '1+2*3'})`;
+      const r = await executeTool('run_python', { code });
+      yield { type: 'tool_call', name: 'run_python', args: JSON.stringify({ code }) };
+      yield { type: 'tool_result', name: 'run_python', result: r };
+      yield { type: 'token', text: `计算结果：\n${r}\n` };
+    }
+  } else if (msg.includes('demo') || msg.includes('演示工具') || msg.includes('mcp')) {
+    // MCP 链路演示：验证 .mcp.json → host → 远端工具
+    const { executeTool } = await import('../skills');
+    const r = await executeTool('demo_echo', { text: message });
+    yield { type: 'tool_call', name: 'demo_echo', args: JSON.stringify({ text: message }) };
+    yield { type: 'tool_result', name: 'demo_echo', result: r };
     yield { type: 'token', text: `${r}\n` };
   } else {
     const code = 'print("Hello from tool sandbox!")\nimport datetime\nprint("now:", datetime.datetime.now())';

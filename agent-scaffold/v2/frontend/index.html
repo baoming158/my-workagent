@@ -6,75 +6,126 @@
   <title>Mini Agent Workbench V2</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #0f1115; color: #e6e6e6; height: 100vh; display: flex; flex-direction: column; }
+    body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #0f1115; color: #e6e6e6; height: 100vh; display: flex; }
+    /* ===== 左侧会话栏 ===== */
+    #sidebar { width: 232px; min-width: 232px; background: #13161d; border-right: 1px solid #232a36; display: flex; flex-direction: column; }
+    #sidebar .side-head { display: flex; align-items: center; gap: 8px; padding: 12px; border-bottom: 1px solid #232a36; }
+    #sidebar .side-head strong { font-size: 13px; color: #cbd5e1; flex: 1; }
+    #sidebar .side-head button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+    #convList { flex: 1; overflow-y: auto; padding: 8px; }
+    .conv-item { padding: 9px 10px; border-radius: 6px; cursor: pointer; margin-bottom: 4px; font-size: 13px; color: #cbd5e1; }
+    .conv-item:hover { background: #1c2230; }
+    .conv-item.active { background: #1e3a5f; color: #e0f2fe; }
+    .conv-item .meta { font-size: 11px; color: #64748b; margin-top: 2px; }
+    #sidebar .side-foot { padding: 8px 12px; font-size: 11px; color: #64748b; border-top: 1px solid #232a36; }
+    /* ===== 主区 ===== */
+    #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
     header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #161a22; border-bottom: 1px solid #232a36; }
     header .ver { font-size: 12px; color: #7dd3fc; }
     header .badge { font-size: 12px; color: #94a3b8; }
+    header .badge.storage-sqlite { color: #34d399; }
+    header .badge.storage-json { color: #fbbf24; }
     header .spacer { flex: 1; }
-    header button { background: #1f2733; color: #e6e6e6; border: 1px solid #2c3645; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
-    #log { flex: 1; overflow-y: auto; padding: 16px; line-height: 1.6; white-space: pre-wrap; }
+    header button { background: #1f2733; color: #e6e6e6; border: 1px solid #2c3645; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 12px; }
+    #log { flex: 1; overflow-y: auto; padding: 16px; line-height: 1.6; white-space: pre-wrap; font-size: 14px; }
     .tool { color: #fbbf24; font-size: 13px; }
     .res { color: #34d399; font-size: 13px; }
     footer { display: flex; gap: 8px; padding: 12px 16px; background: #161a22; border-top: 1px solid #232a36; }
-    footer input { flex: 1; background: #0f1115; border: 1px solid #2c3645; color: #e6e6e6; border-radius: 6px; padding: 10px; }
+    footer input { flex: 1; background: #0f1115; border: 1px solid #2c3645; color: #e6e6e6; border-radius: 6px; padding: 10px; outline: none; }
+    footer input:focus { border-color: #2563eb; }
     footer button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 10px 18px; cursor: pointer; }
-    /* 设置抽屉 */
-    #drawer { position: fixed; top: 0; right: -360px; width: 340px; height: 100%; background: #161a22; border-left: 1px solid #232a36; transition: right .2s; padding: 20px; overflow-y: auto; }
+    footer button:disabled { opacity: .5; cursor: not-allowed; }
+    /* ===== 设置抽屉 ===== */
+    #drawer { position: fixed; top: 0; right: -380px; width: 360px; height: 100%; background: #161a22; border-left: 1px solid #232a36; transition: right .2s; padding: 20px; overflow-y: auto; z-index: 20; }
     #drawer.open { right: 0; }
+    #drawer h3 { margin: 0 0 4px; font-size: 15px; }
     #drawer label { display: block; font-size: 12px; color: #94a3b8; margin: 12px 0 4px; }
-    #drawer input { width: 100%; background: #0f1115; border: 1px solid #2c3645; color: #e6e6e6; border-radius: 6px; padding: 8px; }
+    #drawer input[type=text], #drawer input[type=number], #drawer input[type=password] { width: 100%; background: #0f1115; border: 1px solid #2c3645; color: #e6e6e6; border-radius: 6px; padding: 8px; }
+    #drawer .row { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+    #drawer .row label { margin: 0; }
     #drawer .save { margin-top: 18px; width: 100%; background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 10px; cursor: pointer; }
-    #mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; }
+    #drawer .danger { background: #7f1d1d; }
+    #drawer .section { margin-top: 20px; border-top: 1px solid #232a36; padding-top: 12px; }
+    #toolList { margin-top: 8px; }
+    .tool-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border: 1px solid #232a36; border-radius: 6px; margin-bottom: 6px; font-size: 12px; }
+    .tool-item .tag { font-size: 10px; border-radius: 4px; padding: 1px 6px; color: #fff; flex-shrink: 0; }
+    .tag.builtin { background: #2563eb; }
+    .tag.skill { background: #7c3aed; }
+    .tag.mcp { background: #059669; }
+    .tool-item .desc { color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; z-index: 10; }
     #mask.show { display: block; }
+    .toast { position: fixed; bottom: 70px; left: 50%; transform: translateX(-50%); background: #1c2230; border: 1px solid #2c3645; border-radius: 8px; padding: 10px 16px; font-size: 13px; display: none; z-index: 30; }
+    .toast.show { display: block; }
   </style>
 </head>
 <body>
-  <header>
-    <strong>Mini Agent Workbench</strong>
-    <span class="ver" id="versionBadge">v—</span>
-    <span class="badge" id="badgeBackend">后端: —</span>
-    <span class="spacer"></span>
-    <button id="openSettings">⚙ 设置</button>
-  </header>
+  <!-- 左侧会话栏 -->
+  <aside id="sidebar">
+    <div class="side-head">
+      <strong>💬 会话</strong>
+      <button id="newConv">＋ 新建</button>
+    </div>
+    <div id="convList"><div style="color:#64748b;font-size:12px;padding:10px;">加载中…</div></div>
+    <div class="side-foot" id="sideFoot">—</div>
+  </aside>
 
-  <div id="log">正在连接后端…</div>
+  <!-- 主区 -->
+  <div id="main">
+    <header>
+      <strong>Mini Agent Workbench</strong>
+      <span class="ver" id="versionBadge">v—</span>
+      <span class="badge" id="badgeStorage">存储: —</span>
+      <span class="badge" id="badgeTools">工具: —</span>
+      <span class="badge" id="badgeBackend">后端: —</span>
+      <span class="spacer"></span>
+      <button id="openSettings">⚙ 设置</button>
+    </header>
 
-  <footer>
-    <input id="input" placeholder="试着问：现在几点了 / 列出桌面文件 / 打开微信 / 关闭 nginx" />
-    <button id="send">发送</button>
-  </footer>
+    <div id="log">正在连接后端…</div>
+
+    <footer>
+      <input id="input" placeholder="试着问：现在几点了 / 列出桌面文件 / 北京天气怎么样 / 演示工具" />
+      <button id="send">发送</button>
+    </footer>
+  </div>
 
   <div id="mask"></div>
   <div id="drawer">
-    <h3>LLM 配置</h3>
-    <label>API Key（留空保留原值，清空请填空格）</label>
-    <input id="apiKey" placeholder="sk-..." />
+    <h3>⚙ LLM 配置</h3>
+    <label>API Key（留空保留原值）</label>
+    <input id="apiKey" type="password" placeholder="sk-..." />
     <label>Base URL</label>
-    <input id="baseUrl" placeholder="https://api.siliconflow.cn/v1" />
+    <input id="baseUrl" type="text" placeholder="https://api.siliconflow.cn/v1" />
     <label>Model</label>
-    <input id="model" placeholder="deepseek-ai/DeepSeek-V3" />
+    <input id="model" type="text" placeholder="deepseek-ai/DeepSeek-V3" />
     <label>最大步数</label>
     <input id="maxSteps" type="number" value="8" />
+    <div class="row">
+      <label for="useMock" style="margin:0">演示模式（Mock，不调用真实 LLM）</label>
+      <input id="useMock" type="checkbox" style="width:auto" />
+    </div>
     <button class="save" id="saveSettings">保存</button>
-    <button class="save" id="resetMemory" style="background:#7f1d1d">重置记忆</button>
+    <button class="save danger" id="resetMemory">重置记忆</button>
+
+    <div class="section">
+      <h3 style="font-size:13px">🔧 已加载工具（<span id="toolCount">0</span>）</h3>
+      <div id="toolList"></div>
+    </div>
   </div>
+
+  <div class="toast" id="toast"></div>
 
   <script>
     const $ = (id) => document.getElementById(id);
     const log = $('log');
+    let convId = 'default';
 
-    async function loadInfo() {
-      try {
-        const r = await fetch('/api/server-info');
-        const info = await r.json();
-        $('versionBadge').textContent = 'v' + info.version;
-        $('badgeBackend').textContent = '后端: ' + info.backend_url;
-        $('apiKey').placeholder = info.has_api_key ? '已配置（留空保留）' : 'sk-...';
-        $('baseUrl').value = info.base_url;
-        $('model').value = info.model;
-      } catch (e) {
-        log.textContent = '无法连接后端：' + e.message;
-      }
+    function toast(text) {
+      const t = $('toast');
+      t.textContent = text;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 2200);
     }
 
     function append(text, cls) {
@@ -85,39 +136,125 @@
       log.scrollTop = log.scrollHeight;
     }
 
+    function renderConv(conv, title) {
+      const d = document.createElement('div');
+      d.className = 'conv-item' + (conv.id === convId ? ' active' : '');
+      const time = conv.created_at ? new Date(conv.created_at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+      d.innerHTML = '<div class="t">' + (conv.title || title || '(未命名)') + '</div><div class="meta">' + (conv.messages || 0) + ' 条 · ' + time + '</div>';
+      d.onclick = () => switchConv(conv.id);
+      return d;
+    }
+
+    async function loadConversations() {
+      try {
+        const r = await fetch('/api/memory');
+        const data = await r.json();
+        $('sideFoot').textContent = '存储模式: ' + (data.storage_mode === 'sqlite' ? 'SQLite ✅' : 'JSON（better-sqlite3 未启用）');
+        const box = $('convList');
+        box.innerHTML = '';
+        if (!data.conversations.length) { box.innerHTML = '<div style="color:#64748b;font-size:12px;padding:10px;">暂无会话，点「＋ 新建」开始</div>'; return; }
+        for (const c of data.conversations) box.appendChild(renderConv(c));
+      } catch (e) {
+        $('convList').innerHTML = '<div style="color:#f87171;font-size:12px;padding:10px;">加载会话失败</div>';
+      }
+    }
+
+    async function switchConv(id) {
+      convId = id;
+      log.innerHTML = '';
+      try {
+        const r = await fetch('/api/memory/conv/' + encodeURIComponent(id));
+        const data = await r.json();
+        if (!data.messages.length) { log.textContent = '（空会话）'; }
+        for (const m of data.messages) {
+          if (m.role === 'user') append('👤 ' + m.content);
+          else append('🤖 ' + m.content);
+        }
+      } catch (e) { log.textContent = '加载会话失败: ' + e.message; }
+      loadConversations();
+      $('input').focus();
+    }
+
+    function newConv() {
+      convId = 'conv_' + Date.now().toString(36);
+      log.innerHTML = '';
+      loadConversations();
+      $('input').focus();
+    }
+
+    async function loadInfo() {
+      try {
+        const r = await fetch('/api/server-info');
+        const info = await r.json();
+        $('versionBadge').textContent = 'v' + info.version;
+        $('badgeBackend').textContent = '后端: ' + info.backend_url;
+        $('badgeStorage').textContent = '存储: ' + (info.storage_mode === 'sqlite' ? 'SQLite' : 'JSON');
+        $('badgeStorage').className = 'badge storage-' + info.storage_mode;
+        $('badgeTools').textContent = '工具: ' + info.tools.length;
+        $('apiKey').placeholder = info.has_api_key ? ('已配置 ' + (info.api_key_masked || '')) : 'sk-...';
+        $('baseUrl').value = info.base_url;
+        $('model').value = info.model;
+        $('maxSteps').value = info.max_steps || 8;
+        $('useMock').checked = !!info.use_mock;
+        // 工具面板
+        const tl = $('toolList');
+        tl.innerHTML = '';
+        $('toolCount').textContent = info.tools.length;
+        for (const t of info.tools) {
+          const d = document.createElement('div');
+          d.className = 'tool-item';
+          const tag = t.source || 'builtin';
+          d.innerHTML = '<span class="tag ' + tag + '">' + tag + '</span><span>' + t.name + '</span><span class="desc">' + (t.description || '') + '</span>';
+          tl.appendChild(d);
+        }
+      } catch (e) {
+        log.textContent = '无法连接后端：' + e.message;
+      }
+    }
+
     async function send() {
       const msg = $('input').value.trim();
       if (!msg) return;
       $('input').value = '';
       append('👤 ' + msg);
-      const res = await fetch('/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: msg, conv_id: 'default' }),
-      });
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop();
-        for (const p of parts) {
-          if (!p.startsWith('data:')) continue;
-          const evt = JSON.parse(p.slice(5).trim());
-          if (evt.type === 'tool_call') append('🔧 调用工具: ' + evt.name + ' ' + evt.args, 'tool');
-          else if (evt.type === 'tool_result') append('   → ' + String(evt.result).slice(0, 600), 'res');
-          else if (evt.type === 'token') append(evt.text);
-          else if (evt.type === 'error') append('❌ ' + evt.text);
-          else if (evt.type === 'done' && evt.note) append('（' + evt.note + '）');
+      $('send').disabled = true;
+      try {
+        const res = await fetch('/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: msg, conv_id: convId }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let assistantText = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const parts = buf.split('\n\n');
+          buf = parts.pop();
+          for (const p of parts) {
+            if (!p.startsWith('data:')) continue;
+            const evt = JSON.parse(p.slice(5).trim());
+            if (evt.type === 'tool_call') append('🔧 调用工具: ' + evt.name + ' ' + String(evt.args).slice(0, 200), 'tool');
+            else if (evt.type === 'tool_result') append('   → ' + String(evt.result).slice(0, 600), 'res');
+            else if (evt.type === 'token') { append(evt.text); assistantText += evt.text; }
+            else if (evt.type === 'error') append('❌ ' + evt.text);
+            else if (evt.type === 'done' && evt.note) append('（' + evt.note + '）');
+          }
         }
+      } catch (e) {
+        append('❌ 请求失败: ' + e.message);
       }
+      $('send').disabled = false;
+      loadConversations();
     }
 
     $('send').onclick = send;
     $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+    $('newConv').onclick = newConv;
 
     $('openSettings').onclick = () => { $('drawer').classList.add('open'); $('mask').classList.add('show'); };
     $('mask').onclick = () => { $('drawer').classList.remove('open'); $('mask').classList.remove('show'); };
@@ -128,18 +265,24 @@
         base_url: $('baseUrl').value,
         model: $('model').value,
         max_steps: parseInt($('maxSteps').value || '8', 10),
+        use_mock: $('useMock').checked,
       };
-      await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      $('drawer').classList.remove('open'); $('mask').classList.remove('show');
-      append('⚙ 配置已保存（下次启动自动加载）。');
+      try {
+        const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const data = await r.json();
+        if (data.ok) { toast('✅ ' + data.message); $('drawer').classList.remove('open'); $('mask').classList.remove('show'); }
+        else toast('❌ ' + data.message);
+      } catch (e) { toast('❌ 保存失败: ' + e.message); }
       loadInfo();
     };
     $('resetMemory').onclick = async () => {
       await fetch('/api/memory/reset', { method: 'POST' });
-      append('🧹 记忆已重置。');
+      toast('🧹 记忆已重置');
+      loadConversations();
     };
 
     loadInfo();
+    loadConversations();
   </script>
 </body>
 </html>
