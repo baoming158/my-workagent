@@ -11,8 +11,14 @@ import { runAgent } from './agent/engine';
 import { listTools } from './skills';
 import { getWorkDir } from './tools';
 
-/** /chat 单次请求总超时（毫秒）：超时后强制 emit error 并结束流 */
-const TOTAL_TIMEOUT_MS = parseInt(process.env.CHAT_TIMEOUT_MS || '120000', 10);
+/**
+ * /chat 双超时（毫秒）：
+ *  - IDLE：距上一个 SSE 事件超过该时长（LLM 卡死/工具挂起）→ 中断。事件持续流动即不断续期，
+ *    coding 多步任务（写文件/跑命令）可能远超旧版 120s 硬上限，不再用「总时长」一刀切。
+ *  - ABSOLUTE：单次请求绝对上限，防无限流。
+ */
+const CHAT_IDLE_TIMEOUT_MS = parseInt(process.env.CHAT_IDLE_TIMEOUT_MS || '180000', 10);
+const TOTAL_TIMEOUT_MS = parseInt(process.env.CHAT_TIMEOUT_MS || '600000', 10);
 
 function pickPort(preferred: number, maxTry = 20): Promise<number> {
   return new Promise((resolve) => {
@@ -132,7 +138,8 @@ export async function startServer(): Promise<http.Server> {
     res.json({ ok: true, work_dir: getWorkDir(), message: persisted ? '工作目录已更新并持久化' : '工作目录已更新（本次运行生效）' });
   });
 
-  app.post('/api/config', (req, res) => {    const body = req.body || {};
+  app.post('/api/config', (req, res) => {
+    const body = req.body || {};
     const values = parseEnvFile(ENV_PATH);
     if (body.api_key !== undefined) values.OPENAI_API_KEY = body.api_key === '' ? '' : body.api_key;
     if (body.base_url !== undefined) values.OPENAI_BASE_URL = body.base_url;
@@ -168,25 +175,36 @@ export async function startServer(): Promise<http.Server> {
 
     const history = getRecentHistory(convId, 20);
     let assistant = '';
-    // 总超时兜底：无论卡在何处（首帧 / 工具 / LLM），到点必断，不给客户端无限挂起
+    // 双超时兜底：事件活动即续期（空闲 IDLE 阈值才中断），另有绝对上限防无限流
     let finished = false;
-    const guard = setTimeout(() => {
+    let lastActive = Date.now();
+    const startTs = Date.now();
+    const guard = setInterval(() => {
       if (finished) return;
-      try {
-        res.write(`data: ${JSON.stringify({ type: 'error', text: `执行超时（${TOTAL_TIMEOUT_MS / 1000}s），已中断` })}\n\n`);
-        res.end();
-      } catch {}
-      finished = true;
-    }, TOTAL_TIMEOUT_MS);
+      const idle = Date.now() - lastActive;
+      const total = Date.now() - startTs;
+      if (idle > CHAT_IDLE_TIMEOUT_MS || total > TOTAL_TIMEOUT_MS) {
+        try {
+          const why = idle > CHAT_IDLE_TIMEOUT_MS
+            ? `空闲超时（${Math.round(CHAT_IDLE_TIMEOUT_MS / 1000)}s 无响应），已中断`
+            : `执行超时（${Math.round(TOTAL_TIMEOUT_MS / 1000)}s 上限），已中断`;
+          res.write(`data: ${JSON.stringify({ type: 'error', text: why })}\n\n`);
+          res.end();
+        } catch {}
+        finished = true;
+        clearInterval(guard);
+      }
+    }, 5000);
     try {
       for await (const evt of runAgent(message, convId, history)) {
-        if (evt.type === 'token') assistant += evt.text;
+        lastActive = Date.now();
+        if (evt.type === 'token' || evt.type === 'token_delta') assistant += evt.text;
         res.write(`data: ${JSON.stringify(evt)}\n\n`);
       }
     } catch (e: any) {
       res.write(`data: ${JSON.stringify({ type: 'error', text: e?.message || String(e) })}\n\n`);
     }
-    clearTimeout(guard);
+    clearInterval(guard);
     if (assistant.trim()) addMessage(convId, 'assistant', assistant);
     // 空响应兜底后自愈：物理删除 SQLite 中末尾孤立 user 配对，让下次发新 prompt 干净起步
     // （触发条件：本轮 assistant 为空，且 messages 数量 > 0）

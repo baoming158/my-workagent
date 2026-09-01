@@ -32,7 +32,7 @@ function buildSystemPrompt(): string {
 }
 
 export interface AgentEvent {
-  type: 'token' | 'tool_call' | 'tool_result' | 'llm_usage' | 'done' | 'error';
+  type: 'token' | 'token_delta' | 'tool_call' | 'tool_result' | 'llm_usage' | 'done' | 'error';
   [k: string]: any;
 }
 
@@ -141,7 +141,11 @@ export async function* runAgent(
       if (u) usage = u;
       const delta = (chunk as any).choices?.[0]?.delta;
       if (!delta) continue;
-      if (delta.content) content += delta.content;
+      if (delta.content) {
+        content += delta.content;
+        // WorkBuddy 式逐字流式：内容边生成边推给前端（前端在同一块内追加显示）
+        yield { type: 'token_delta', text: delta.content };
+      }
       for (const tc of delta.tool_calls || []) {
         const i = tc.index;
         calls[i] = calls[i] || { id: '', name: '', arguments: '' };
@@ -175,7 +179,7 @@ export async function* runAgent(
     }
 
     if (content.trim()) {
-      yield { type: 'token', text: content };
+      // 内容已通过 token_delta 逐字推送，这里直接收尾（不再重复 yield 全文）
       yield { type: 'done' };
       return;
     }

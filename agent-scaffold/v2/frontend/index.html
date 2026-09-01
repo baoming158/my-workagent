@@ -32,6 +32,7 @@
     #log { flex: 1; overflow-y: auto; padding: 16px; line-height: 1.6; white-space: pre-wrap; font-size: 14px; }
     .tool { color: #fbbf24; font-size: 13px; }
     .res { color: #34d399; font-size: 13px; }
+    .pending { color: #64748b; font-size: 13px; }
     footer { display: flex; gap: 8px; padding: 12px 16px; background: #161a22; border-top: 1px solid #232a36; }
     footer input { flex: 1; background: #0f1115; border: 1px solid #2c3645; color: #e6e6e6; border-radius: 6px; padding: 10px; outline: none; }
     footer input:focus { border-color: #2563eb; }
@@ -269,6 +270,7 @@
     async function switchConv(id) {
       convId = id;
       log.innerHTML = '';
+      curMsg = null; pendingEl = null;
       try {
         const r = await fetch('/api/memory/conv/' + encodeURIComponent(id));
         const data = await r.json();
@@ -285,6 +287,7 @@
     function newConv() {
       convId = 'conv_' + Date.now().toString(36);
       log.innerHTML = '';
+      curMsg = null; pendingEl = null;
       loadConversations();
       $('input').focus();
     }
@@ -335,11 +338,29 @@
       }
     }
 
+    // ===== WorkBuddy 式流式渲染：当前消息块（token 逐字追加）+ 思考中指示 =====
+    let curMsg = null;      // 当前正在流式输出的消息块
+    let pendingEl = null;   // 「思考中…」指示条
+    function scrollLog() { log.scrollTop = log.scrollHeight; }
+    function clearPending() { if (pendingEl) { pendingEl.remove(); pendingEl = null; } }
+    function ensureMsg() {
+      clearPending();
+      if (!curMsg) { curMsg = document.createElement('div'); curMsg.className = 'msg'; log.appendChild(curMsg); }
+      return curMsg;
+    }
+    function endMsg() { curMsg = null; }
+
     async function send() {
       const msg = $('input').value.trim();
       if (!msg) return;
       $('input').value = '';
+      endMsg();
       append('👤 ' + msg);
+      pendingEl = document.createElement('div');
+      pendingEl.className = 'pending';
+      pendingEl.textContent = '⏳ 思考中…（工具调用与回复将实时显示）';
+      log.appendChild(pendingEl);
+      scrollLog();
       $('send').disabled = true;
       try {
         const res = await fetch('/chat', {
@@ -351,7 +372,6 @@
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';
-        let assistantText = '';
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -361,17 +381,32 @@
           for (const p of parts) {
             if (!p.startsWith('data:')) continue;
             const evt = JSON.parse(p.slice(5).trim());
-            if (evt.type === 'tool_call') append('🔧 调用工具: ' + evt.name + ' ' + String(evt.args).slice(0, 200), 'tool');
-            else if (evt.type === 'tool_result') append('   → ' + String(evt.result).slice(0, 600), 'res');
-            else if (evt.type === 'token') { append(evt.text); assistantText += evt.text; }
-            else if (evt.type === 'llm_usage') appendUsage(evt);
-            else if (evt.type === 'error') append('❌ ' + evt.text);
-            else if (evt.type === 'done' && evt.note) append('（' + evt.note + '）');
+            if (evt.type === 'token_delta' || evt.type === 'token') {
+              // WorkBuddy 式：同一消息块内逐字追加，而不是每条另起一行
+              const m = ensureMsg();
+              m.textContent += evt.text;
+              scrollLog();
+            } else if (evt.type === 'tool_call') {
+              endMsg(); clearPending();
+              append('🔧 调用工具: ' + evt.name + ' ' + String(evt.args).slice(0, 200), 'tool');
+            } else if (evt.type === 'tool_result') {
+              append('   → ' + String(evt.result).slice(0, 600), 'res');
+            } else if (evt.type === 'llm_usage') {
+              endMsg(); clearPending();
+              appendUsage(evt);
+            } else if (evt.type === 'error') {
+              endMsg(); clearPending();
+              append('❌ ' + evt.text);
+            } else if (evt.type === 'done' && evt.note) {
+              append('（' + evt.note + '）');
+            }
           }
         }
       } catch (e) {
+        clearPending();
         append('❌ 请求失败: ' + e.message);
       }
+      clearPending();
       $('send').disabled = false;
       loadConversations();
     }
