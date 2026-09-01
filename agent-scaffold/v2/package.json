@@ -48,6 +48,9 @@
       "main": "electron/main.js"
     },
     "asar": true,
+    "asarUnpack": [
+      "mcp-server-demo.js"
+    ],
     "win": {
       "target": [
         {

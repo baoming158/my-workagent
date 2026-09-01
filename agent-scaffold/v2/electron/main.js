@@ -7,12 +7,39 @@ let tray = null;
 let server = null;
 let isQuitting = false; // 区分「关闭到托盘」与「真正退出」
 
+// 启动追踪：写入 userData（打包后 app.asar 只读，__dirname 相对路径会静默失败）
+const TRACE = path.join(app.getPath('userData'), 'boot-trace.log');
+const trace = (m) => { try { require('fs').appendFileSync(TRACE, `${new Date().toISOString()} ${m}\n`); } catch {} };
+process.on('uncaughtException', (e) => trace('uncaughtException: ' + (e && e.stack || e)));
+process.on('unhandledRejection', (e) => trace('unhandledRejection: ' + (e && (e.stack || e))));
+trace(`=== 启动 argv=${process.argv.join(' ')} NODE_OPTIONS=${process.env.NODE_OPTIONS || ''}`);
+
 async function boot() {
-  // 注意：编译产物在 build/ 下（不是 dist/，dist 在本机被环境钩子锁定）
-  const { startServer } = require('../build/server.js');
-  server = await startServer();
-  createWindow();
-  createTray();
+  try {
+    trace('boot: 开始');
+    // 初始化顺序必须与 build/index.js 一致：工具注册 → skills → MCP → 开门
+    // （此前只 require 了 server.js，导致打包版 tools:[] —— 内置工具/skill/MCP 全部缺失）
+    require('../build/tools.js');                       // 副作用 import：注册 8 个内置工具
+    trace('boot: tools.js 已加载');
+    const { loadSkills } = require('../build/skills.js');
+    const { loadMcpServers } = require('../build/mcp.js');
+    const { startServer } = require('../build/server.js');
+    loadSkills();
+    trace('boot: skills 已加载');
+    loadMcpServers();
+    trace('boot: mcp 已启动');
+    server = await startServer();
+    trace('boot: server 已启动 port=' + (global.PORT || 8000));
+    createWindow();
+    createTray();
+    trace('boot: 窗口+托盘完成');
+  } catch (e) {
+    trace('boot 失败: ' + ((e && e.stack) || e));
+    // 打包后没有控制台，启动失败必须弹窗可见，否则表现为"连不上后端"的哑故障
+    const { dialog } = require('electron');
+    dialog.showErrorBox('Mini Agent Workbench 启动失败', String((e && e.stack) || e));
+    app.quit();
+  }
 }
 
 function createWindow() {

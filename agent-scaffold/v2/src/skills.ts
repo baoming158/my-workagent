@@ -85,7 +85,10 @@ function parseSkillMd(md: string): SkillMeta {
  * 行为与 WorkBuddy 一致：放入目录即注册，需重启加载。
  */
 export function loadSkills(dir?: string) {
-  const base = dir || path.resolve(process.cwd(), 'skills');
+  // 默认目录：build/ 的上一级（= 项目根；Electron 打包后 = asar 根）。
+  // 不能用 process.cwd()：双击 exe 时 cwd 是 exe 所在目录，找不到 asar 内的 skills/。
+  const root = path.resolve(__dirname, '..', 'skills');
+  const base = dir || (fs.existsSync(root) ? root : path.resolve(process.cwd(), 'skills'));
   if (!fs.existsSync(base)) {
     console.log('[skills] 未找到 skills 目录，跳过:', base);
     return;

@@ -165,5 +165,10 @@ export async function startServer(): Promise<http.Server> {
   const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`✅ Mini Agent Workbench V2 已启动: http://127.0.0.1:${PORT}  (存储:${storageMode()})`);
   });
+  // pickPort 探测与实际监听之间存在竞态：极端情况下仍可能 EADDRINUSE，不兜底会让主进程无声崩溃
+  server.on('error', (e: any) => {
+    console.error(`❌ 端口 ${PORT} 监听失败:`, e?.message || e);
+    process.exit(1);
+  });
   return server;
 }

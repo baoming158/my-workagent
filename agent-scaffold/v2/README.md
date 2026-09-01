@@ -38,6 +38,16 @@ npm run dev                    # _build.js 编译 + 启动后端（build/index.j
 # 浏览器等价体验：启动后访问 http://127.0.0.1:8000（Electron 窗口加载的就是同一地址）
 ```
 
+> ⚠️ **在 WorkBuddy 等 Electron 宿主的终端里测试 electron 的坑**：宿主会给子进程注入
+> `ELECTRON_RUN_AS_NODE=1` 和 `NODE_OPTIONS=--use-system-ca`（Electron 33 内嵌 Node 20 不认识后者），
+> 导致 electron.exe 被迫以纯 Node 模式运行：打包 exe 秒退(exit 0)、dev 模式报
+> `Cannot find module 'electron'`。这不是应用的问题。测试前清掉即可：
+> ```bash
+> env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS ./node_modules/.bin/electron .
+> ```
+> （PowerShell：`$env:ELECTRON_RUN_AS_NODE=$null; $env:NODE_OPTIONS=$null`）
+> 用户从资源管理器双击不受影响。启动卡壳时可看 `%APPDATA%\mini-agent-workbench-v2\boot-trace.log`。
+
 ## MCP 接入（工具/技能可插拔之二）
 `v2/.mcp.json` 声明 stdio MCP server，服务启动时自动拉起并注册其工具：
 

@@ -27,10 +27,18 @@ class McpClient {
   private toolList: { name: string; description: string; inputSchema: any }[] = [];
 
   constructor(cfg: McpServerCfg) {
-    // command 为 "node" 时用当前进程的可执行文件（不依赖 PATH，Electron 打包后同样成立）
-    const bin = cfg.command === 'node' ? process.execPath : cfg.command;
+    const env: Record<string, string> = { ...process.env, ...(cfg.env || {}) };
+    let bin: string;
+    if (cfg.command === 'node') {
+      bin = process.execPath; // 不依赖 PATH
+      // Electron 环境下 execPath 是 Electron exe（打包后是 MiniAgentWorkbenchV2.exe），
+      // 直接 spawn 会把整个 app 重新拉起（随即被单实例锁干掉）。必须以纯 Node 模式运行。
+      if ((process.versions as any)?.electron) env.ELECTRON_RUN_AS_NODE = '1';
+    } else {
+      bin = cfg.command;
+    }
     this.proc = spawn(bin, cfg.args || [], {
-      env: { ...process.env, ...(cfg.env || {}) },
+      env,
       // 注意：第三个 'pipe' 而非 'ignore' —— stderr 必须保留为流，否则 proc.stderr 为 null，
       // 下面 .on('data') 会抛 "Cannot read properties of null"
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -101,15 +109,37 @@ class McpClient {
   }
 }
 
+/**
+ * 把相对的脚本参数解析为绝对路径（相对 .mcp.json 所在目录）。
+ * Electron 打包后配置在 asar 内，而子进程（纯 Node 模式）读不到 asar 里的文件，
+ * 因此 asar 内路径自动改写为 asarUnpack 产物路径（app.asar.unpacked/...）。
+ */
+function resolveScriptArg(a: string, baseDir: string): string {
+  if (!/\.(m?c?js)$/i.test(a) || path.isAbsolute(a)) return a;
+  const p = path.resolve(baseDir, a);
+  if (!fs.existsSync(p)) return a;
+  if (/(^|[\\/])app\.asar([\\/])/.test(p)) {
+    const unpacked = p.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+    if (fs.existsSync(unpacked)) return unpacked;
+  }
+  return p;
+}
+
 export function loadMcpServers(configPath?: string) {
-  const p = configPath || path.resolve(process.cwd(), '.mcp.json');
+  // 默认：build/ 的上一级（= 项目根 / asar 根），双击 exe 时 cwd 不可用
+  const defaultPath = path.resolve(__dirname, '..', '.mcp.json');
+  const p = configPath || (fs.existsSync(defaultPath) ? defaultPath : path.resolve(process.cwd(), '.mcp.json'));
   if (!fs.existsSync(p)) return;
   let cfg: any;
   try { cfg = JSON.parse(fs.readFileSync(p, 'utf-8')); } catch { return; }
+  const baseDir = path.dirname(p);
   const servers: Record<string, McpServerCfg> = cfg.mcpServers || {};
-  for (const [name, sc] of Object.entries(servers)) {
+  for (const [name, rawCfg] of Object.entries(servers)) {
     try {
-      const client = new McpClient(sc as McpServerCfg);
+      const sc = { ...(rawCfg as McpServerCfg) };
+      // 相对脚本路径 → 相对配置目录的绝对路径（兼容 asar unpack 改写）
+      if (sc.args?.length) sc.args = sc.args.map((a) => resolveScriptArg(a, baseDir));
+      const client = new McpClient(sc);
       client.init().then(() => {
         const tools = client.getTools();
         for (const t of tools) registerTool(t);
