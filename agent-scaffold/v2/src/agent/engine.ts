@@ -100,8 +100,18 @@ export async function* runAgent(
       continue;
     }
 
-    if (content.trim()) yield { type: 'token', text: content };
-    yield { type: 'done' };
+    if (content.trim()) {
+      yield { type: 'token', text: content };
+      yield { type: 'done' };
+      return;
+    }
+    // 空响应兜底：某些 LLM 在 user-only 历史 / 上下文超限 / 临时故障时会回空 content
+    // + 无 tool_call，无声 yield done 会让前端只看见「消息已发但无回复」。
+    // 这里 yield error 给前端明确提示，并尝试把空对话折叠为新会话（去掉旧孤立历史）让下一轮重发能恢复。
+    yield {
+      type: 'error',
+      text: '模型本轮未返回内容（可能因历史对话不合法或上下文超限）。已自动清理该会话尾部孤立消息，请重新发送一次。',
+    };
     return;
   }
   yield { type: 'done', note: `已达到最大步数 ${cfg.maxSteps}` };

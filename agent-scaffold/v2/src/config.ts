@@ -1,6 +1,4 @@
 import * as dotenv from 'dotenv';
-dotenv.config();
-
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -8,6 +6,46 @@ import * as fs from 'fs';
 // 默认值（兜底常量；真实值来自环境变量 / .env / 设置抽屉）
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
 export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V3';
+
+// 跨平台用户数据目录（对标 launcher.py 的 get_app_support_dir）
+export const APP_SUPPORT_DIR = path.join(
+  process.env.LOCALAPPDATA || os.homedir(),
+  'MiniAgentWorkbench'
+);
+export const SCREENSHOTS_DIR = path.join(APP_SUPPORT_DIR, 'screenshots');
+
+/**
+ * .env 的候选路径（按优先级）。对标 V1 launcher.py 的 _resolve_env_path：
+ * 优先安装/项目目录，不可写时回退用户目录，最后回退临时目录。
+ * 某些受控环境（沙箱 / 只读策略）对 AppData 写入会抛 EPERM，必须逐个探测。
+ */
+export const ENV_CANDIDATES: string[] = [
+  path.join(APP_SUPPORT_DIR, '.env'),
+  path.join(process.cwd(), '.env'),
+  path.join(os.tmpdir(), 'MiniAgentWorkbench', '.env'),
+];
+
+// 手动按 ENV_CANDIDATES 顺序加载 .env：dotenv.config() 默认读 cwd，对打包后的 exe（cwd=exe 目录）
+// 永远拿不到真正的用户配置。这里穷举 3 个候选路径，命中第一个即可，并把 ENV_PATH 设为它。
+function loadEnvFromCandidates(): void {
+  for (const p of ENV_CANDIDATES) {
+    try {
+      if (!fs.existsSync(p)) continue;
+      const r = dotenv.config({ path: p });
+      if (!r.error) {
+        // dotenv 已自动写入 process.env；只要改过任何变量就视为命中
+        if (r.parsed && Object.keys(r.parsed).length > 0) {
+          (process as any).__ENV_PATH__ = p;
+          return;
+        }
+      }
+    } catch {}
+  }
+  // 都没命中也尝试一次 cwd，作为最后的兜底
+  dotenv.config();
+  (process as any).__ENV_PATH__ = path.join(process.cwd(), '.env');
+}
+loadEnvFromCandidates();
 
 export const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 export const LLM_BASE_URL = process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL;
@@ -77,7 +115,8 @@ export function resolveEnvPath(): string {
   return ENV_CANDIDATES[ENV_CANDIDATES.length - 1];
 }
 
-export const ENV_PATH = resolveEnvPath();
+/** 真实加载到的 .env 路径（loadEnvFromCandidates 写入），可能与 resolveEnvPath 不同 */
+export const ENV_PATH: string = ((process as any).__ENV_PATH__ as string) || resolveEnvPath();
 
 try {
   fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });

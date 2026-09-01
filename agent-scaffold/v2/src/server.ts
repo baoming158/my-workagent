@@ -6,7 +6,7 @@ import * as net from 'net';
 import {
   DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock,
 } from './config';
-import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode } from './memory';
+import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode, orphanUserCutIndex, deleteMessagesFrom } from './memory';
 import { runAgent } from './agent/engine';
 import { listTools } from './skills';
 
@@ -146,6 +146,16 @@ export async function startServer(): Promise<http.Server> {
     }
     clearTimeout(guard);
     if (assistant.trim()) addMessage(convId, 'assistant', assistant);
+    // 空响应兜底后自愈：物理删除 SQLite 中末尾孤立 user 配对，让下次发新 prompt 干净起步
+    // （触发条件：本轮 assistant 为空，且 messages 数量 > 0）
+    if (!assistant.trim()) {
+      const all = getConversationMessages(convId);
+      const cutIdx = orphanUserCutIndex(all);
+      if (cutIdx < all.length) {
+        const removed = deleteMessagesFrom(convId, cutIdx);
+        if (removed > 0) console.log(`[memory] 已清理 ${convId} 末尾 ${removed} 条孤立 user 消息（空响应兜底）`);
+      }
+    }
     if (!finished) { finished = true; res.end(); }
   });
 

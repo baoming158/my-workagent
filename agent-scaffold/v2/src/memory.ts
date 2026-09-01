@@ -94,15 +94,82 @@ export function addMessage(convId: string, role: string, content: string) {
   db.prepare('INSERT INTO messages(conv_id, role, content, ts) VALUES(?,?,?,?)').run(convId, role, content, Date.now());
 }
 
+/**
+ * 取最近 N 条历史，**返回完整 user↔assistant 配对**（裁掉末尾孤立的 user）。
+ * 解决「4 条 user + 0 条 assistant 的非法历史喂给 LLM 返回空 content」的根因。
+ * 算法：从尾部找第一条 user 之前的所有消息，按原顺序返回。
+ *   - 末尾是 user（孤立）→ 丢掉，包括它之后没有 assistant 配对的所有尾部片段
+ *   - 末尾是 assistant 或工具消息 → 整段保留
+ */
 export function getRecentHistory(convId: string, limit = 20): { role: string; content: string }[] {
-  if (useJson) {
-    const m = json.conversations[convId]?.messages || [];
-    return m.slice(-limit).map((x: any) => ({ role: x.role, content: x.content }));
+  const raw = useJson
+    ? (json.conversations[convId]?.messages || []).slice(-limit).map((x: any) => ({ role: x.role, content: x.content }))
+    : db
+        .prepare('SELECT role, content FROM messages WHERE conv_id=? ORDER BY id DESC LIMIT ?')
+        .all(convId, limit)
+        .reverse();
+  if (!raw.length) return raw;
+  // 从尾部遍历找到第一个 user 的位置之前的所有消息（保留配对）
+  const lastUserIdx = (() => {
+    for (let i = raw.length - 1; i >= 0; i--) if (raw[i].role === 'user') return i;
+    return -1;
+  })();
+  if (lastUserIdx < 0) return raw;                       // 没有任何 user，正常返回
+  // 从 lastUserIdx 开始往前找上一个 assistant/tool 的位置；只返回 [0..prevAssistant] + user 之前的那段
+  let safeEnd = lastUserIdx;                            // 末尾孤立 user 的位置将被排除
+  for (let i = lastUserIdx - 1; i >= 0; i--) {
+    if (raw[i].role === 'assistant' || raw[i].role === 'tool') {
+      safeEnd = i + 1;                                  // 包含这条 assistant/tool
+      break;
+    }
+    if (raw[i].role === 'user') safeEnd = i;            // 串联 user 也算前端边界（不常见，但兜底）
   }
-  return db
-    .prepare('SELECT role, content FROM messages WHERE conv_id=? ORDER BY id DESC LIMIT ?')
-    .all(convId, limit)
-    .reverse();
+  // 若最后一条其实是合法的 user（前面有 assistant 配对），保留它
+  if (raw[lastUserIdx - 1]?.role === 'assistant' || raw[lastUserIdx - 1]?.role === 'tool') {
+    safeEnd = lastUserIdx + 1;
+  }
+  return raw.slice(0, safeEnd);
+}
+
+/**
+ * 计算"末尾孤立 user 配对"的最终合法边界（同 getRecentHistory 算法，可独立调用）。
+ * 用于在检测到 LLM 空响应时物理清理 SQLite 中的孤立 user，让会话自愈。
+ */
+export function orphanUserCutIndex(rows: { role: string }[]): number {
+  if (!rows.length) return 0;
+  const lastUserIdx = (() => {
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].role === 'user') return i;
+    return -1;
+  })();
+  if (lastUserIdx < 0) return rows.length;
+  let safeEnd = lastUserIdx;
+  for (let i = lastUserIdx - 1; i >= 0; i--) {
+    if (rows[i].role === 'assistant' || rows[i].role === 'tool') { safeEnd = i + 1; break; }
+    if (rows[i].role === 'user') safeEnd = i;
+  }
+  if (rows[lastUserIdx - 1]?.role === 'assistant' || rows[lastUserIdx - 1]?.role === 'tool') {
+    safeEnd = lastUserIdx + 1;
+  }
+  return safeEnd;
+}
+
+/** 物理删除 SQLite/JSON 中从索引 cutIndex 之后的所有消息（用于空响应兜底后的孤立 user 清理） */
+export function deleteMessagesFrom(convId: string, cutIndex: number): number {
+  if (useJson) {
+    const arr = json.conversations[convId]?.messages || [];
+    if (!arr.length || cutIndex >= arr.length) return 0;
+    const removed = arr.length - cutIndex;
+    json.conversations[convId].messages = arr.slice(0, cutIndex);
+    return removed;
+  }
+  // SQLite：按 id 删除 cutIndex 之后的所有消息
+  const all = db.prepare('SELECT id FROM messages WHERE conv_id=? ORDER BY id').all(convId) as { id: number }[];
+  if (cutIndex >= all.length) return 0;
+  const ids = all.slice(cutIndex).map((r) => r.id);
+  if (!ids.length) return 0;
+  const placeholders = ids.map(() => '?').join(',');
+  const info = db.prepare(`DELETE FROM messages WHERE id IN (${placeholders})`).run(...ids);
+  return info.changes || 0;
 }
 
 export function setFact(key: string, value: string) {
