@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { DEFAULT_BASE_URL, DEFAULT_MODEL } from '../config';
+import { DEFAULT_BASE_URL, DEFAULT_MODEL, resolveUseMock } from '../config';
 import { getToolSchemas, executeTool, getTool } from '../skills';
 import { addMessage, getAllFacts } from '../memory';
 
@@ -33,7 +33,7 @@ function liveConfig() {
     apiKey: process.env.OPENAI_API_KEY || '',
     baseURL: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
     model: process.env.MODEL || DEFAULT_MODEL,
-    useMock: (process.env.USE_MOCK || '0') === '1',
+    useMock: resolveUseMock().useMock,
     maxSteps: parseInt(process.env.MAX_STEPS || '8', 10),
   };
 }
@@ -49,7 +49,8 @@ export async function* runAgent(
     return;
   }
   if (!cfg.apiKey) {
-    yield { type: 'error', text: '未配置 OPENAI_API_KEY，请到 ⚙ 设置里粘贴后重启（或设置 USE_MOCK=1 体验演示）。' };
+    // 仅在用户显式 USE_MOCK=0 但又没配 Key 时走到这里。提示用户两条路任选其一。
+    yield { type: 'error', text: '未配置 OPENAI_API_KEY。请二选一：①到 ⚙ 设置粘贴 API Key 后保存；或②取消 USE_MOCK 复选框使用演示模式（无需 Key）。' };
     return;
   }
 

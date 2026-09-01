@@ -25,6 +25,8 @@
     header .badge { font-size: 12px; color: #94a3b8; }
     header .badge.storage-sqlite { color: #34d399; }
     header .badge.storage-json { color: #fbbf24; }
+    header .badge.mock-on { color: #fb923c; background: rgba(251, 146, 60, 0.1); padding: 2px 8px; border-radius: 4px; }
+    header .badge.mock-off { color: #4ade80; background: rgba(74, 222, 128, 0.1); padding: 2px 8px; border-radius: 4px; }
     header .spacer { flex: 1; }
     header button { background: #1f2733; color: #e6e6e6; border: 1px solid #2c3645; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 12px; }
     #log { flex: 1; overflow-y: auto; padding: 16px; line-height: 1.6; white-space: pre-wrap; font-size: 14px; }
@@ -76,6 +78,7 @@
       <strong>Mini Agent Workbench</strong>
       <span class="ver" id="versionBadge">v—</span>
       <span class="badge" id="badgeStorage">存储: —</span>
+      <span class="badge" id="badgeMode" style="display:none">—</span>
       <span class="badge" id="badgeTools">工具: —</span>
       <span class="badge" id="badgeBackend">后端: —</span>
       <span class="spacer"></span>
@@ -188,6 +191,17 @@
         const info = await r.json();
         $('versionBadge').textContent = 'v' + info.version;
         $('badgeBackend').textContent = '后端: ' + info.backend_url;
+        // 模式徽标：mock=橙「演示模式」，真实=绿「API ✓」
+        const modeBadge = $('badgeMode');
+        if (info.use_mock) {
+          modeBadge.textContent = info.use_mock_reason === 'no_api_key' ? '🎭 演示模式（未配置 API Key）' : '🎭 演示模式';
+          modeBadge.className = 'badge mock-on';
+          modeBadge.style.display = 'inline-block';
+        } else {
+          modeBadge.textContent = '🔑 API 已配置';
+          modeBadge.className = 'badge mock-off';
+          modeBadge.style.display = 'inline-block';
+        }
         $('badgeStorage').textContent = '存储: ' + (info.storage_mode === 'sqlite' ? 'SQLite' : 'JSON');
         $('badgeStorage').className = 'badge storage-' + info.storage_mode;
         $('badgeTools').textContent = '工具: ' + info.tools.length;

@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
 import {
-  DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey,
+  DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock,
 } from './config';
 import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode } from './memory';
 import { runAgent } from './agent/engine';
@@ -69,11 +69,13 @@ export async function startServer(): Promise<http.Server> {
   app.use(express.static(path.join(__dirname, '..', 'frontend')));
 
   app.get('/api/server-info', (_req, res) => {
+    const mock = resolveUseMock();
     res.json({
       ok: true,
       version: VERSION,
       backend_url: `http://127.0.0.1:${PORT}`,
-      use_mock: (process.env.USE_MOCK || '0') === '1',
+      use_mock: mock.useMock,
+      use_mock_reason: mock.reason,
       has_api_key: !!process.env.OPENAI_API_KEY,
       api_key_masked: maskKey(process.env.OPENAI_API_KEY || ''),
       base_url: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
@@ -82,6 +84,7 @@ export async function startServer(): Promise<http.Server> {
       default_model: DEFAULT_MODEL,
       storage_mode: storageMode(),
       env_path: ENV_PATH,
+      max_steps: parseInt(process.env.MAX_STEPS || '8', 10),
       tools: listTools(),
     });
   });

@@ -9,10 +9,29 @@ import * as fs from 'fs';
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
 export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V3';
 
-export const LLM_API_KEY = process.env.OPENAI_API_KEY || '';
+export const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 export const LLM_BASE_URL = process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL;
 export const LLM_MODEL = process.env.MODEL || DEFAULT_MODEL;
+
+/** 旧字段：保留兼容。引擎层已统一改用 resolveUseMock() */
 export const USE_MOCK = (process.env.USE_MOCK || '0') === '1';
+
+/**
+ * 决定是否走 mock 引擎。语义：
+ * 1. 用户显式 USE_MOCK=1 → mock（reason=explicit_env）
+ * 2. 用户显式 USE_MOCK=0 → 真实引擎（reason=env_off）
+ * 3. 没设 USE_MOCK 但 OPENAI_API_KEY 为空 → 自动 mock（reason=no_api_key，开箱即用）
+ * 4. 没设 USE_MOCK 也有 API Key → 真实引擎（reason=api_key_present）
+ *
+ * 这样新装用户即使没配 Key 也能开箱看到完整对话效果；填了真 Key 自动升级。
+ */
+export function resolveUseMock(): { useMock: boolean; reason: 'explicit_env' | 'env_off' | 'no_api_key' | 'api_key_present' } {
+  const raw = (process.env.USE_MOCK || '').trim();
+  if (raw === '1') return { useMock: true, reason: 'explicit_env' };
+  if (raw === '0') return { useMock: false, reason: 'env_off' };
+  if (!OPENAI_API_KEY) return { useMock: true, reason: 'no_api_key' };
+  return { useMock: false, reason: 'api_key_present' };
+}
 export const MAX_STEPS = parseInt(process.env.MAX_STEPS || '8', 10);
 export const TOOL_TIMEOUT = parseInt(process.env.TOOL_TIMEOUT || '10', 10);
 export const VERSION = '2.0.0';

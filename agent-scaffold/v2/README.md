@@ -61,6 +61,22 @@ npm run dev                    # _build.js 编译 + 启动后端（build/index.j
   带 `source: "mcp"` 条目
 - Mock 演示模式下直接对话即可验证：`北京天气怎么样`（demo_weather）、`帮我计算 12*8-3`（demo_calc）、`演示工具`（demo_echo）
 
+## 运行模式（开箱即用 + 一键升级）
+
+引擎根据环境自动决定走 mock 还是真 LLM，由 `config.resolveUseMock()` 集中判断：
+
+| `OPENAI_API_KEY` | `USE_MOCK` 环境 | 实际模式 | `use_mock_reason` |
+|---|---|---|---|
+| 空 / 未设 | 未设 | **Mock（演示模式）** | `no_api_key` ← 开箱即用 |
+| 空 / 未设 | `=1` | Mock | `explicit_env` |
+| 空 / 未设 | `=0` | 报错（提示去 ⚙ 设置粘贴 Key 或开 USE_MOCK） | `env_off` |
+| 已设 | 未设 | 真 LLM | `api_key_present` |
+| 已设 | `=1` | Mock | `explicit_env` |
+| 已设 | `=0` | 真 LLM | `env_off` |
+
+UI 顶栏会同步显示模式徽标：橙色「🎭 演示模式（未配置 API Key）」或绿色「🔑 API 已配置」。
+从演示模式升级到真引擎：⚙ 设置 → 粘贴 `OPENAI_API_KEY` → 保存 → 退出 exe 重启即可（`.env` 写在 `%LOCALAPPDATA%\MiniAgentWorkbench\.env`）。
+
 ## 启用真 SQLite（默认 JSON 回退）
 better-sqlite3 是原生模块，`--ignore-scripts` 安装时无编译产物，会自动回退 JSON 存储。
 两种启用方式：
