@@ -303,9 +303,14 @@
           $('badgeWorkdir').textContent = '📁 ' + (wd.length > 28 ? '…' + wd.slice(-27) : wd);
           $('badgeWorkdir').title = '工作目录: ' + info.work_dir + '\n点击可切换（写代码/生成项目时文件的根目录）';
         }
-        // 模式徽标：mock=橙「演示模式」，真实=绿「API ✓」
+        // 模式徽标：mock=橙「演示模式」，真实=绿「API ✓」，Key 被判定为占位值=红「Key 无效」
         const modeBadge = $('badgeMode');
-        if (info.use_mock) {
+        if (info.api_key_invalid) {
+          modeBadge.textContent = '⚠️ API Key 无效或未配置（点⚙设置重填）';
+          modeBadge.className = 'badge mock-on';
+          modeBadge.style.display = 'inline-block';
+          modeBadge.style.color = '#f87171';
+        } else if (info.use_mock) {
           modeBadge.textContent = info.use_mock_reason === 'no_api_key' ? '🎭 演示模式（未配置 API Key）' : '🎭 演示模式';
           modeBadge.className = 'badge mock-on';
           modeBadge.style.display = 'inline-block';
@@ -419,13 +424,15 @@
     $('mask').onclick = () => { $('drawer').classList.remove('open'); $('mask').classList.remove('show'); };
 
     $('saveSettings').onclick = async () => {
-      const body = {
-        api_key: $('apiKey').value || null,
+      const akVal = $('apiKey').value.trim();
+      const body: any = {
+        // 空值直接省略：历史上传 null 会被服务端写成字面量 "null"，导致后续全部 401
         base_url: $('baseUrl').value,
         model: $('model').value,
-        max_steps: parseInt($('maxSteps').value || '8', 10),
+        max_steps: parseInt($('maxSteps').value || '12', 10),
         use_mock: $('useMock').checked,
       };
+      if (akVal) body.api_key = akVal;
       try {
         const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         const data = await r.json();

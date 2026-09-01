@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { DEFAULT_BASE_URL, DEFAULT_MODEL, resolveUseMock } from '../config';
+import { DEFAULT_BASE_URL, DEFAULT_MODEL, resolveUseMock, sanitizeApiKey } from '../config';
 import { getToolSchemas, executeTool, getTool } from '../skills';
 import { addMessage, getAllFacts, logLlmCall } from '../memory';
 import { getWorkDir } from '../tools';
@@ -59,11 +59,12 @@ function recordUsage(
 
 function liveConfig() {
   return {
-    apiKey: process.env.OPENAI_API_KEY || '',
+    // Key 必须消毒：.env 里残留字面量 "null"/"undefined"/过短值一律视为未配置（走 mock 而非硬报 401）
+    apiKey: sanitizeApiKey(process.env.OPENAI_API_KEY),
     baseURL: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
     model: process.env.MODEL || DEFAULT_MODEL,
     useMock: resolveUseMock().useMock,
-    maxSteps: parseInt(process.env.MAX_STEPS || '8', 10),
+    maxSteps: parseInt(process.env.MAX_STEPS || '12', 10),
   };
 }
 
@@ -192,7 +193,34 @@ export async function* runAgent(
     };
     return;
   }
-  yield { type: 'done', note: `已达到最大步数 ${cfg.maxSteps}` };
+  // 步数用尽：不再静默终止，补一次「禁用工具」的收尾调用，把已完成的工作总结给用户
+  const summaryPrompt = '已达到本次任务的最大步骤数。请直接用中文总结你已经完成的工作、产出的文件，以及下一步建议（不要再调用任何工具）。';
+  try {
+    const sStart = Date.now();
+    let usageSummary: any = null;
+    const sStream: any = await client.chat.completions.create({
+      model: cfg.model,
+      messages: [...messages, { role: 'user', content: summaryPrompt }],
+      stream: true,
+      temperature: 0,
+    });
+    let s = '';
+    for await (const chunk of sStream) {
+      const d = (chunk as any).choices?.[0]?.delta;
+      if ((chunk as any).usage) usageSummary = (chunk as any).usage;
+      if (d?.content) { s += d.content; yield { type: 'token_delta', text: d.content }; }
+    }
+    yield recordUsage({
+      conv_id: convId, question: summaryPrompt, model: cfg.model, base_url: cfg.baseURL,
+      prompt_tokens: usageSummary?.prompt_tokens ?? null,
+      completion_tokens: usageSummary?.completion_tokens ?? null,
+      total_tokens: usageSummary?.total_tokens ?? null,
+      duration_ms: Date.now() - sStart, ok: true,
+    });
+  } catch (e: any) {
+    yield { type: 'error', text: '步数用尽且总结失败：' + (e?.message || String(e)) };
+  }
+  yield { type: 'done', note: `已达到最大步数 ${cfg.maxSteps}（已自动总结）` };
 }
 
 // ---------------- Mock 引擎（零配置演示，类似 WorkBuddy 的兜底） ----------------

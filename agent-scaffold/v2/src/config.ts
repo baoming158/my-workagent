@@ -55,22 +55,39 @@ export const LLM_MODEL = process.env.MODEL || DEFAULT_MODEL;
 export const USE_MOCK = (process.env.USE_MOCK || '0') === '1';
 
 /**
+ * Key 消毒：历史上 /api/config 曾把前端传的 null 原样写成字面量 "null" 进 .env，
+ * 导致后续所有请求 401（UI 却显示「API 已配置」——典型的显示/真相不一致）。
+ * 这里统一把占位值/空串/过短值视为「未配置」，让引擎自动回落演示模式而不是硬报 401。
+ */
+const INVALID_KEY_PLACEHOLDERS = ['null', 'undefined', 'none', 'nan', 'sk-', 'false', '0'];
+export function sanitizeApiKey(raw?: string): string {
+  const v = (raw ?? '').trim();
+  if (!v) return '';
+  if (INVALID_KEY_PLACEHOLDERS.includes(v.toLowerCase())) return '';
+  if (v.length < 8) return '';
+  return v;
+}
+
+/**
  * 决定是否走 mock 引擎。语义：
  * 1. 用户显式 USE_MOCK=1 → mock（reason=explicit_env）
- * 2. 用户显式 USE_MOCK=0 → 真实引擎（reason=env_off）
+ * 2. 用户显式 USE_MOCK=0 → 真实引擎（reason=env_off）；Key 被判定为占位值时仍回落 mock（reason=invalid_api_key）
  * 3. 没设 USE_MOCK 但 OPENAI_API_KEY 为空 → 自动 mock（reason=no_api_key，开箱即用）
- * 4. 没设 USE_MOCK 也有 API Key → 真实引擎（reason=api_key_present）
+ * 4. 没设 USE_MOCK 也有合法 API Key → 真实引擎（reason=api_key_present）
  *
  * 这样新装用户即使没配 Key 也能开箱看到完整对话效果；填了真 Key 自动升级。
  */
-export function resolveUseMock(): { useMock: boolean; reason: 'explicit_env' | 'env_off' | 'no_api_key' | 'api_key_present' } {
+export function resolveUseMock(): { useMock: boolean; reason: 'explicit_env' | 'env_off' | 'no_api_key' | 'invalid_api_key' | 'api_key_present' } {
   const raw = (process.env.USE_MOCK || '').trim();
   if (raw === '1') return { useMock: true, reason: 'explicit_env' };
-  if (raw === '0') return { useMock: false, reason: 'env_off' };
-  if (!OPENAI_API_KEY) return { useMock: true, reason: 'no_api_key' };
+  if (raw === '0') {
+    if (!sanitizeApiKey(process.env.OPENAI_API_KEY)) return { useMock: true, reason: 'invalid_api_key' };
+    return { useMock: false, reason: 'env_off' };
+  }
+  if (!sanitizeApiKey(process.env.OPENAI_API_KEY)) return { useMock: true, reason: 'no_api_key' };
   return { useMock: false, reason: 'api_key_present' };
 }
-export const MAX_STEPS = parseInt(process.env.MAX_STEPS || '8', 10);
+export const MAX_STEPS = parseInt(process.env.MAX_STEPS || '12', 10);
 export const TOOL_TIMEOUT = parseInt(process.env.TOOL_TIMEOUT || '10', 10);
 // 版本号运行时从 package.json 读取（build/ 上一级即项目根；asar 内 package.json 同样可读），避免改版忘改这里
 export const VERSION = (() => {

@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
 import {
-  DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock,
+  DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock, sanitizeApiKey,
 } from './config';
 import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode, orphanUserCutIndex, deleteMessagesFrom, listLlmLogs } from './memory';
 import { runAgent } from './agent/engine';
@@ -83,7 +83,9 @@ export async function startServer(): Promise<http.Server> {
       backend_url: `http://127.0.0.1:${PORT}`,
       use_mock: mock.useMock,
       use_mock_reason: mock.reason,
-      has_api_key: !!process.env.OPENAI_API_KEY,
+      // has_api_key 必须用消毒后的真值判断，否则 .env 里残留 "null" 会显示「已配置」→ 与引擎 401 打架
+      has_api_key: !!sanitizeApiKey(process.env.OPENAI_API_KEY),
+      api_key_invalid: !!process.env.OPENAI_API_KEY && !sanitizeApiKey(process.env.OPENAI_API_KEY),
       api_key_masked: maskKey(process.env.OPENAI_API_KEY || ''),
       base_url: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
       model: process.env.MODEL || DEFAULT_MODEL,
@@ -92,7 +94,7 @@ export async function startServer(): Promise<http.Server> {
       storage_mode: storageMode(),
       env_path: ENV_PATH,
       work_dir: getWorkDir(),
-      max_steps: parseInt(process.env.MAX_STEPS || '8', 10),
+      max_steps: parseInt(process.env.MAX_STEPS || '12', 10),
       tools: listTools(),
     });
   });
@@ -141,9 +143,19 @@ export async function startServer(): Promise<http.Server> {
   app.post('/api/config', (req, res) => {
     const body = req.body || {};
     const values = parseEnvFile(ENV_PATH);
-    if (body.api_key !== undefined) values.OPENAI_API_KEY = body.api_key === '' ? '' : body.api_key;
-    if (body.base_url !== undefined) values.OPENAI_BASE_URL = body.base_url;
-    if (body.model !== undefined) values.MODEL = body.model;
+    // 铁律：空值/占位值（null / '' / 'null' / 'undefined' / 过短）一律「保留原值」，
+    // 绝不能写进 .env —— 历史上前端未填 Key 时传 null，把字面量 "null" 写成 Key，导致全部请求 401。
+    const KEY_NULLISH = (v: any) => v === undefined || v === null || String(v).trim() === '';
+    const skipped: string[] = [];
+    const ak = KEY_NULLISH(body.api_key) ? '' : String(body.api_key).trim();
+    if (ak) {
+      if (sanitizeApiKey(ak)) values.OPENAI_API_KEY = ak;
+      else skipped.push('OPENAI_API_KEY（值无效，已保留原值）');
+    } else {
+      skipped.push('OPENAI_API_KEY（未填写，已保留原值）');
+    }
+    if (!KEY_NULLISH(body.base_url)) values.OPENAI_BASE_URL = String(body.base_url).trim();
+    if (!KEY_NULLISH(body.model)) values.MODEL = String(body.model).trim();
     if (body.use_mock !== undefined) values.USE_MOCK = body.use_mock ? '1' : '0';
     if (body.max_steps !== undefined && body.max_steps > 0) values.MAX_STEPS = String(body.max_steps);
     let savedTo = '';
@@ -155,7 +167,8 @@ export async function startServer(): Promise<http.Server> {
     }
     // 运行时热更新（下次请求生效）
     for (const [k, v] of Object.entries(values)) process.env[k] = v;
-    res.json({ ok: true, message: '配置已保存，下次启动自动加载；当前进程立即生效。', env_path: savedTo });
+    const extra = skipped.length ? `；${skipped.join('、')}` : '';
+    res.json({ ok: true, message: `配置已保存，下次启动自动加载；当前进程立即生效${extra}。`, env_path: savedTo, has_api_key: !!sanitizeApiKey(values.OPENAI_API_KEY || process.env.OPENAI_API_KEY) });
   });
 
   app.post('/chat', async (req, res) => {
