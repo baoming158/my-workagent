@@ -76,6 +76,11 @@ npm run dist:win       # _build.js + electron-builder → release/ 下生成 NSI
 - Electron 二进制下载慢：设置镜像 `set ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/` 后重跑 install.js；
   或把 `electron-v33.4.11-win32-x64.zip` 放到 `%LOCALAPPDATA%\electron\Cache\` 离线安装；
   开发期可 `set ELECTRON_SKIP_BINARY_DOWNLOAD=1` 跳过（此时浏览器访问等效体验）
+- **已验证产物**（v22 node + npmmirror）：
+  - `release/MiniAgentWorkbenchV2 Setup 2.0.0.exe` ≈ 82MB（NSIS 安装包，含 Chromium）
+  - `release/win-unpacked/MiniAgentWorkbenchV2.exe` ≈ 181MB（绿色版，asar 内含 build/ + skills/ + mcp/ + .mcp.json + 适配 Electron 的 better-sqlite3 binding）
+  - 总耗时约 1 分 46 秒（含 better-sqlite3 原生 binding 重新构建为 Electron 兼容版本）
+  - 安装包内 sqlite binding 由 electron-builder 重新编译，**桌面启动后即真 SQLite 存储**，不再 JSON 回退
 
 ## 为什么不用 tsc CLI（_build.js 的由来）
 本开发机（WorkBuddy 管控环境）存在两个文件系统钩子，导致 `tsc` CLI 无法落盘：

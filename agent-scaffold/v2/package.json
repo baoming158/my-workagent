@@ -2,6 +2,7 @@
   "name": "mini-agent-workbench-v2",
   "version": "2.0.0",
   "private": true,
+  "author": "MiniAgent Team",
   "description": "Mini Agent Workbench V2 - WorkBuddy 同款架构（Electron + Node 后端 + OpenAI 兼容引擎 + MCP/Skill 可插拔 + SQLite 记忆）",
   "main": "electron/main.js",
   "engines": {
@@ -15,10 +16,10 @@
     "dist:win": "node _build.js && electron-builder --win nsis"
   },
   "dependencies": {
+    "better-sqlite3": "^11.3.0",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "openai": "^4.56.0",
-    "better-sqlite3": "^11.3.0"
+    "openai": "^4.56.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
@@ -51,7 +52,9 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },
