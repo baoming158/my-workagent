@@ -1,0 +1,70 @@
+import * as dotenv from 'dotenv';
+dotenv.config();
+
+import * as os from 'os';
+import * as path from 'path';
+import * as fs from 'fs';
+
+// 默认值（兜底常量；真实值来自环境变量 / .env / 设置抽屉）
+export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
+export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V3';
+
+export const LLM_API_KEY = process.env.OPENAI_API_KEY || '';
+export const LLM_BASE_URL = process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL;
+export const LLM_MODEL = process.env.MODEL || DEFAULT_MODEL;
+export const USE_MOCK = (process.env.USE_MOCK || '0') === '1';
+export const MAX_STEPS = parseInt(process.env.MAX_STEPS || '8', 10);
+export const TOOL_TIMEOUT = parseInt(process.env.TOOL_TIMEOUT || '10', 10);
+export const VERSION = '2.0.0';
+
+export const IS_MAC = process.platform === 'darwin';
+export const IS_WIN = process.platform === 'win32';
+
+// 跨平台用户数据目录（对标 launcher.py 的 get_app_support_dir）
+export const APP_SUPPORT_DIR = path.join(
+  process.env.LOCALAPPDATA || os.homedir(),
+  'MiniAgentWorkbench'
+);
+export const SCREENSHOTS_DIR = path.join(APP_SUPPORT_DIR, 'screenshots');
+
+/**
+ * .env 的候选路径（按优先级）。对标 V1 launcher.py 的 _resolve_env_path：
+ * 优先安装/项目目录，不可写时回退用户目录，最后回退临时目录。
+ * 某些受控环境（沙箱 / 只读策略）对 AppData 写入会抛 EPERM，必须逐个探测。
+ */
+export const ENV_CANDIDATES: string[] = [
+  path.join(APP_SUPPORT_DIR, '.env'),
+  path.join(process.cwd(), '.env'),
+  path.join(os.tmpdir(), 'MiniAgentWorkbench', '.env'),
+];
+
+function isWritableDir(dir: string): boolean {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, '.write_probe');
+    fs.writeFileSync(probe, '1', 'utf-8');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 选出第一个可写的 .env 路径；全不可写则返回最后一个候选（由调用方捕获异常） */
+export function resolveEnvPath(): string {
+  for (const p of ENV_CANDIDATES) {
+    if (isWritableDir(path.dirname(p))) return p;
+  }
+  return ENV_CANDIDATES[ENV_CANDIDATES.length - 1];
+}
+
+export const ENV_PATH = resolveEnvPath();
+
+try {
+  fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
+} catch {}
+
+export function maskKey(k: string): string {
+  if (!k || k.length < 8) return '';
+  return k.slice(0, 3) + '••••••••' + k.slice(-4);
+}

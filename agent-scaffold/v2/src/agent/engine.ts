@@ -1,0 +1,133 @@
+import OpenAI from 'openai';
+import { DEFAULT_BASE_URL, DEFAULT_MODEL } from '../config';
+import { getToolSchemas, executeTool, getTool } from '../skills';
+import { addMessage } from '../memory';
+
+const SYSTEM_PROMPT = `你是一个轻量 AI Agent 工作台的核心引擎。
+你可以直接用自然语言回答用户；当任务需要实时信息、计算或执行操作时，调用提供的工具（functions）。
+请用简体中文回复，步骤清晰。
+启动应用/文件操作的硬性分流规则：
+1) 「打开/启动/拉起 X 应用」→ 调用 launch_app 或 open_and_screenshot；绝对不要用 list_directory 实现「打开应用」。
+2) 「列桌面/下载文件」「看看 D 盘下」→ 用 list_directory。
+3) 「关闭/停止 X 进程或服务」→ 用 kill_process。
+4) 「截图」→ 用 screenshot。
+5) 计算/数据处理 → 用 run_python。`;
+
+export interface AgentEvent {
+  type: 'token' | 'tool_call' | 'tool_result' | 'done' | 'error';
+  [k: string]: any;
+}
+
+function liveConfig() {
+  return {
+    apiKey: process.env.OPENAI_API_KEY || '',
+    baseURL: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
+    model: process.env.MODEL || DEFAULT_MODEL,
+    useMock: (process.env.USE_MOCK || '0') === '1',
+    maxSteps: parseInt(process.env.MAX_STEPS || '8', 10),
+  };
+}
+
+export async function* runAgent(
+  message: string,
+  convId: string,
+  history: { role: string; content: string }[]
+): AsyncGenerator<AgentEvent> {
+  const cfg = liveConfig();
+  if (cfg.useMock) {
+    yield* mockRun(message);
+    return;
+  }
+  if (!cfg.apiKey) {
+    yield { type: 'error', text: '未配置 OPENAI_API_KEY，请到 ⚙ 设置里粘贴后重启（或设置 USE_MOCK=1 体验演示）。' };
+    return;
+  }
+
+  const messages: any[] = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    ...history.map((h) => ({ role: h.role, content: h.content })),
+    { role: 'user', content: message },
+  ];
+  const client = new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL });
+  const tools = getToolSchemas();
+
+  for (let step = 0; step < cfg.maxSteps; step++) {
+    const stream = await client.chat.completions.create({
+      model: cfg.model,
+      messages,
+      tools: tools.length ? tools : undefined,
+      stream: true,
+      temperature: 0,
+    });
+    let content = '';
+    const calls: Record<number, { id: string; name: string; arguments: string }> = {};
+    for await (const chunk of stream) {
+      const delta = (chunk as any).choices?.[0]?.delta;
+      if (!delta) continue;
+      if (delta.content) content += delta.content;
+      for (const tc of delta.tool_calls || []) {
+        const i = tc.index;
+        calls[i] = calls[i] || { id: '', name: '', arguments: '' };
+        if (tc.id) calls[i].id = tc.id;
+        if (tc.function?.name) calls[i].name = tc.function.name;
+        if (tc.function?.arguments) calls[i].arguments += tc.function.arguments;
+      }
+    }
+
+    if (Object.keys(calls).length) {
+      const toolCallsArr: any[] = [];
+      for (const c of Object.values(calls)) {
+        let args: any = {};
+        try { args = JSON.parse(c.arguments || '{}'); } catch {}
+        yield { type: 'tool_call', name: c.name, args: c.arguments };
+        const result = await executeTool(c.name, args);
+        yield { type: 'tool_result', name: c.name, result };
+        messages.push({ role: 'tool', tool_call_id: c.id, content: result });
+        toolCallsArr.push({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments || '{}' } });
+      }
+      messages.push({ role: 'assistant', content, tool_calls: toolCallsArr });
+      continue;
+    }
+
+    if (content.trim()) yield { type: 'token', text: content };
+    yield { type: 'done' };
+    return;
+  }
+  yield { type: 'done', note: `已达到最大步数 ${cfg.maxSteps}` };
+}
+
+// ---------------- Mock 引擎（零配置演示，类似 WorkBuddy 的兜底） ----------------
+async function* mockRun(message: string): AsyncGenerator<AgentEvent> {
+  yield { type: 'token', text: '（演示模式：未配置 LLM，使用内置 Mock 引擎）\n\n' };
+  const msg = (message || '').toLowerCase();
+  if (msg.includes('时间') || msg.includes('几点') || msg.includes('日期')) {
+    const { executeTool } = await import('../skills');
+    const r = await executeTool('get_current_time', {});
+    yield { type: 'tool_call', name: 'get_current_time', args: '{}' };
+    yield { type: 'tool_result', name: 'get_current_time', result: r };
+    yield { type: 'token', text: `当前时间是：${r}\n` };
+  } else if (msg.includes('桌面') || msg.includes('下载') || msg.includes('列出') || msg.includes('文件') || /[a-z]盘|[a-z]:[\\/]/i.test(message || '')) {
+    const r = await executeTool('list_directory', { path: '桌面' });
+    yield { type: 'tool_call', name: 'list_directory', args: JSON.stringify({ path: '桌面' }) };
+    yield { type: 'tool_result', name: 'list_directory', result: r };
+    yield { type: 'token', text: `已为你查看桌面：\n${r}\n` };
+  } else if (msg.includes('打开') || msg.includes('启动')) {
+    const r = await executeTool('launch_app', { name_or_path: message.replace(/打开|启动|拉起|调起/g, '').trim() });
+    yield { type: 'tool_call', name: 'launch_app', args: JSON.stringify({ name_or_path: message }) };
+    yield { type: 'tool_result', name: 'launch_app', result: r };
+    yield { type: 'token', text: `${r}\n` };
+  } else if (msg.includes('关闭') || msg.includes('停止') || msg.includes('杀')) {
+    const target = message.replace(/关闭|停止|结束|杀掉?|关掉|退出进程/g, '').trim();
+    const r = await executeTool('kill_process', { name: target });
+    yield { type: 'tool_call', name: 'kill_process', args: JSON.stringify({ name: target }) };
+    yield { type: 'tool_result', name: 'kill_process', result: r };
+    yield { type: 'token', text: `${r}\n` };
+  } else {
+    const code = 'print("Hello from tool sandbox!")\nimport datetime\nprint("now:", datetime.datetime.now())';
+    const r = await executeTool('run_python', { code });
+    yield { type: 'tool_call', name: 'run_python', args: JSON.stringify({ code }) };
+    yield { type: 'tool_result', name: 'run_python', result: r };
+    yield { type: 'token', text: `工具执行完成：\n${r}\n` };
+  }
+  yield { type: 'done' };
+}

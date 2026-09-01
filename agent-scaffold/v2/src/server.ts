@@ -1,0 +1,163 @@
+import express from 'express';
+import * as http from 'http';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as net from 'net';
+import {
+  DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey,
+} from './config';
+import { initMemory, ensureConversation, addMessage, getRecentHistory, listConversations, resetMemory, storageMode } from './memory';
+import { runAgent } from './agent/engine';
+import { listTools } from './skills';
+
+/** /chat 单次请求总超时（毫秒）：超时后强制 emit error 并结束流 */
+const TOTAL_TIMEOUT_MS = parseInt(process.env.CHAT_TIMEOUT_MS || '120000', 10);
+
+function pickPort(preferred: number, maxTry = 20): Promise<number> {
+  return new Promise((resolve) => {
+    const tryOnce = (p: number) => {
+      const s = net.createServer();
+      s.once('error', () => (p < preferred + maxTry ? tryOnce(p + 1) : resolve(preferred)));
+      s.once('listening', () => s.close(() => resolve(p)));
+      s.listen(p, '0.0.0.0');
+    };
+    tryOnce(preferred);
+  });
+}
+
+function parseEnvFile(p: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!fs.existsSync(p)) return out;
+  for (const line of fs.readFileSync(p, 'utf-8').split('\n')) {
+    const s = line.trim();
+    if (!s || s.startsWith('#') || !s.includes('=')) continue;
+    const i = s.indexOf('=');
+    out[s.slice(0, i).trim()] = s.slice(i + 1).trim();
+  }
+  return out;
+}
+
+/**
+ * 逐个候选路径尝试写入，返回最终成功的路径。
+ * Windows 受控环境下对 AppData 写入可能抛 EPERM，必须回退而不是让接口 500。
+ */
+function writeEnvFile(values: Record<string, string>): string {
+  const lines = ['# Mini Agent Workbench V2 大模型配置（由界面设置自动保存）。'];
+  for (const [k, v] of Object.entries(values)) lines.push(`${k}=${v}`);
+  const content = lines.join('\n') + '\n';
+  const errors: string[] = [];
+  for (const p of [ENV_PATH, ...ENV_CANDIDATES]) {
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, content, 'utf-8');
+      return p;
+    } catch (e: any) {
+      errors.push(`${p}: ${e?.code || e?.message}`);
+    }
+  }
+  throw new Error('所有候选路径均不可写 -> ' + errors.join(' | '));
+}
+
+export async function startServer(): Promise<http.Server> {
+  initMemory();
+  const app = express();
+  app.use(express.json());
+  app.use((_req, res, next) => { res.header('Access-Control-Allow-Origin', '*'); res.header('Access-Control-Allow-Headers', '*'); res.header('Access-Control-Allow-Methods', '*'); next(); });
+
+  // 静态前端（Electron 窗口直接 loadURL 这个端口，必须能拿到 index.html）
+  // build/ 的上一级即项目根，frontend/ 与 src/ 同级
+  app.use(express.static(path.join(__dirname, '..', 'frontend')));
+
+  app.get('/api/server-info', (_req, res) => {
+    res.json({
+      ok: true,
+      version: VERSION,
+      backend_url: `http://127.0.0.1:${PORT}`,
+      use_mock: (process.env.USE_MOCK || '0') === '1',
+      has_api_key: !!process.env.OPENAI_API_KEY,
+      api_key_masked: maskKey(process.env.OPENAI_API_KEY || ''),
+      base_url: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
+      model: process.env.MODEL || DEFAULT_MODEL,
+      default_base_url: DEFAULT_BASE_URL,
+      default_model: DEFAULT_MODEL,
+      storage_mode: storageMode(),
+      env_path: ENV_PATH,
+      tools: listTools(),
+    });
+  });
+
+  app.post('/api/config', (req, res) => {
+    const body = req.body || {};
+    const values = parseEnvFile(ENV_PATH);
+    if (body.api_key !== undefined) values.OPENAI_API_KEY = body.api_key === '' ? '' : body.api_key;
+    if (body.base_url !== undefined) values.OPENAI_BASE_URL = body.base_url;
+    if (body.model !== undefined) values.MODEL = body.model;
+    if (body.use_mock !== undefined) values.USE_MOCK = body.use_mock ? '1' : '0';
+    if (body.max_steps !== undefined && body.max_steps > 0) values.MAX_STEPS = String(body.max_steps);
+    let savedTo = '';
+    try {
+      savedTo = writeEnvFile(values);
+    } catch (e: any) {
+      // 不 500：把可写性与原因回给前端，便于用户换目录或检查权限
+      return res.json({ ok: false, message: '配置写入失败：' + (e?.message || String(e)), env_path: ENV_PATH, candidates: ENV_CANDIDATES });
+    }
+    // 运行时热更新（下次请求生效）
+    for (const [k, v] of Object.entries(values)) process.env[k] = v;
+    res.json({ ok: true, message: '配置已保存，下次启动自动加载；当前进程立即生效。', env_path: savedTo });
+  });
+
+  app.post('/chat', async (req, res) => {
+    const message = req.body?.message || '';
+    const convId = req.body?.conv_id || 'default';
+    ensureConversation(convId);
+    addMessage(convId, 'user', message);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    // 首包：立刻建立响应头，避免首帧前长时间挂起导致客户端拿到 HTTP 000
+    res.write(`data: ${JSON.stringify({ type: 'start', conv_id: convId })}\n\n`);
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    const history = getRecentHistory(convId, 20);
+    let assistant = '';
+    // 总超时兜底：无论卡在何处（首帧 / 工具 / LLM），到点必断，不给客户端无限挂起
+    let finished = false;
+    const guard = setTimeout(() => {
+      if (finished) return;
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'error', text: `执行超时（${TOTAL_TIMEOUT_MS / 1000}s），已中断` })}\n\n`);
+        res.end();
+      } catch {}
+      finished = true;
+    }, TOTAL_TIMEOUT_MS);
+    try {
+      for await (const evt of runAgent(message, convId, history)) {
+        if (evt.type === 'token') assistant += evt.text;
+        res.write(`data: ${JSON.stringify(evt)}\n\n`);
+      }
+    } catch (e: any) {
+      res.write(`data: ${JSON.stringify({ type: 'error', text: e?.message || String(e) })}\n\n`);
+    }
+    clearTimeout(guard);
+    if (assistant.trim()) addMessage(convId, 'assistant', assistant);
+    if (!finished) { finished = true; res.end(); }
+  });
+
+  app.get('/api/memory', (_req, res) => {
+    res.json({ ok: true, conversations: listConversations(), storage_mode: storageMode() });
+  });
+
+  app.post('/api/memory/reset', (_req, res) => {
+    resetMemory();
+    res.json({ ok: true, message: '记忆已重置' });
+  });
+
+  const PORT = await pickPort(parseInt(process.env.MINIAGENT_PORT || '8000', 10));
+  (global as any).PORT = PORT;
+  process.env.MINIAGENT_PORT = String(PORT);
+  const server = app.listen(PORT, '127.0.0.1', () => {
+    console.log(`✅ Mini Agent Workbench V2 已启动: http://127.0.0.1:${PORT}  (存储:${storageMode()})`);
+  });
+  return server;
+}
