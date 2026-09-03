@@ -38,6 +38,23 @@
     footer input:focus { border-color: #2563eb; }
     footer button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 10px 18px; cursor: pointer; }
     footer button:disabled { opacity: .5; cursor: not-allowed; }
+    #attachBtn { background: #2c3645 !important; padding: 10px 14px !important; font-size: 16px; }
+    #attachBtn:hover { background: #3b475a !important; }
+    /* ===== 附件预览区（输入框上方） ===== */
+    .attachments { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 16px; background: #13161d; border-top: 1px solid #232a36; min-height: 0; }
+    .attachments:empty { display: none; }
+    .attachments .att { position: relative; width: 64px; height: 64px; border-radius: 6px; overflow: hidden; border: 1px solid #2c3645; background: #0f1115; }
+    .attachments .att img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: zoom-in; }
+    .attachments .att .x { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; background: rgba(0,0,0,.7); color: #fff; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; cursor: pointer; line-height: 1; }
+    .attachments .att .x:hover { background: #ef4444; }
+    .attachments .drag { background: #1e3a5f; outline: 2px dashed #2563eb; outline-offset: -4px; }
+    /* ===== 图片消息（用户气泡内的附图） ===== */
+    .msg .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+    .msg .imgs img { max-width: 180px; max-height: 180px; border-radius: 4px; cursor: zoom-in; border: 1px solid #2c3645; }
+    /* ===== 图片灯箱 ===== */
+    #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none; align-items: center; justify-content: center; z-index: 50; cursor: zoom-out; }
+    #lightbox.show { display: flex; }
+    #lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 6px; box-shadow: 0 12px 40px rgba(0,0,0,.6); }
     /* ===== 设置抽屉 ===== */
     #drawer { position: fixed; top: 0; right: -380px; width: 360px; height: 100%; background: #161a22; border-left: 1px solid #232a36; transition: right .2s; padding: 20px; overflow-y: auto; z-index: 20; }
     #drawer.open { right: 0; }
@@ -107,7 +124,10 @@
 
     <div id="log">正在连接后端…</div>
 
+    <div id="attachments" class="attachments"></div>
     <footer>
+      <button id="attachBtn" title="添加图片（也支持拖拽到输入框、或 Ctrl+V 粘贴截屏）">📎</button>
+      <input id="fileInput" type="file" accept="image/*" multiple style="display:none" />
       <input id="input" placeholder="试着问：在工作目录生成一个待办清单网页 / 打开钉钉 / 关闭钉钉 / 现在几点了" />
       <button id="send">发送</button>
     </footer>
@@ -122,6 +142,8 @@
     <input id="baseUrl" type="text" placeholder="https://api.siliconflow.cn/v1" />
     <label>Model</label>
     <input id="model" type="text" placeholder="deepseek-ai/DeepSeek-V3" />
+    <label>视觉模型（发图片时自动切换）</label>
+    <input id="visionModel" type="text" placeholder="Qwen/Qwen2-VL-72B-Instruct" />
     <label>最大步数</label>
     <input id="maxSteps" type="number" value="8" />
     <div class="row">
@@ -138,6 +160,9 @@
   </div>
 
   <div class="toast" id="toast"></div>
+
+  <!-- 图片灯箱（点击放大查看） -->
+  <div id="lightbox"><img alt=""></div>
 
   <!-- LLM 调用记录弹窗 -->
   <div id="llmModal">
@@ -169,6 +194,84 @@
       log.appendChild(div);
       log.scrollTop = log.scrollHeight;
     }
+
+    // ===== 多模态附件（图片） =====
+    // 每个 attachment: { data: 'data:image/png;base64,...', mime, name }
+    const attachments = [];
+
+    function renderAttachments() {
+      const box = $('attachments');
+      box.innerHTML = '';
+      attachments.forEach((a, i) => {
+        const w = document.createElement('div');
+        w.className = 'att';
+        w.innerHTML = '<img src="' + a.data + '" alt="' + (a.name || '') + '"><span class="x" title="移除" data-i="' + i + '">✕</span>';
+        w.querySelector('.x').onclick = (e) => {
+          e.stopPropagation();
+          attachments.splice(parseInt(e.target.dataset.i, 10), 1);
+          renderAttachments();
+        };
+        w.querySelector('img').onclick = () => openLightbox(a.data);
+        box.appendChild(w);
+      });
+    }
+
+    function addAttachmentFromFile(file) {
+      if (!file || !file.type.startsWith('image/')) return;
+      // 单图 8MB 上限（与后端一致），超过提示但不阻塞后续
+      if (file.size > 8 * 1024 * 1024) { toast('⚠️ 跳过超大图片（>' + Math.round(file.size / 1024 / 1024) + 'MB，单张上限 8MB）'); return; }
+      if (attachments.length >= 8) { toast('⚠️ 最多附加 8 张图片'); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        attachments.push({ data: String(reader.result), mime: file.type, name: file.name || '图片' });
+        renderAttachments();
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function openLightbox(src) {
+      const lb = $('lightbox');
+      lb.querySelector('img').src = src;
+      lb.classList.add('show');
+    }
+    $('lightbox').onclick = () => $('lightbox').classList.remove('show');
+    // Esc 关闭灯箱
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('lightbox').classList.remove('show'); });
+
+    // 📎 按钮 → 触发文件选择
+    $('attachBtn').onclick = () => $('fileInput').click();
+    $('fileInput').onchange = (e) => {
+      const files = Array.from((e.target).files || []);
+      for (const f of files) addAttachmentFromFile(f);
+      // 允许重复选同一文件
+      (e.target).value = '';
+    };
+
+    // 粘贴图片（系统截屏 Win+Shift+S、Snipping Tool、QQ/微信等复制图片都进 clipboardData.items）
+    $('input').addEventListener('paste', (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const it of items) {
+        if (it.kind === 'file') {
+          const f = it.getAsFile();
+          if (f) addAttachmentFromFile(f);
+        }
+      }
+    });
+
+    // 拖拽：监听 input 与 attachments 容器（后者覆盖整个输入区）
+    const dropTargets = ['input', 'attachments'];
+    dropTargets.forEach((id) => {
+      const el = $(id);
+      el.addEventListener('dragover', (e) => { e.preventDefault(); el.classList.add('drag'); });
+      el.addEventListener('dragleave', () => el.classList.remove('drag'));
+      el.addEventListener('drop', (e) => {
+        e.preventDefault();
+        el.classList.remove('drag');
+        const files = Array.from(e.dataTransfer?.files || []);
+        for (const f of files) if (f.type.startsWith('image/')) addAttachmentFromFile(f);
+      });
+    });
 
     // 单次 LLM 调用摘要条（模型 + 地址 + token 消耗 + 耗时）
     function appendUsage(u) {
@@ -324,8 +427,9 @@
         $('badgeTools').textContent = '工具: ' + info.tools.length;
         $('apiKey').placeholder = info.has_api_key ? ('已配置 ' + (info.api_key_masked || '')) : 'sk-...';
         $('baseUrl').value = info.base_url;
-        $('model').value = info.model;
-        $('maxSteps').value = info.max_steps || 8;
+$('model').value = info.model;
+      $('visionModel').value = info.vision_model || info.default_vision_model || '';
+      $('maxSteps').value = info.max_steps || 8;
         $('useMock').checked = !!info.use_mock;
         // 工具面板
         const tl = $('toolList');
@@ -357,13 +461,36 @@
 
     async function send() {
       const msg = $('input').value.trim();
-      if (!msg) return;
+      // msg 可空（用户可能只发一张图片问「这是什么」）
+      if (!msg && !attachments.length) return;
       $('input').value = '';
       endMsg();
-      append('👤 ' + msg);
+      // 用户气泡：文字 + 附图缩略图（缩略图点击可放大）
+      const u = document.createElement('div');
+      u.className = 'msg';
+      u.textContent = '👤 ' + (msg || '（仅图片）');
+      if (attachments.length) {
+        const imgs = document.createElement('div');
+        imgs.className = 'imgs';
+        for (const a of attachments) {
+          const img = document.createElement('img');
+          img.src = a.data; img.alt = a.name || '';
+          img.onclick = () => openLightbox(a.data);
+          imgs.appendChild(img);
+        }
+        u.appendChild(imgs);
+      }
+      log.appendChild(u);
+      scrollLog();
+      // 暂存本轮 attachments 给 fetch 用，随后立刻清空（再点发送就是新一轮）
+      const imgsForSend = attachments.slice();
+      attachments.length = 0;
+      renderAttachments();
       pendingEl = document.createElement('div');
       pendingEl.className = 'pending';
-      pendingEl.textContent = '⏳ 思考中…（工具调用与回复将实时显示）';
+      pendingEl.textContent = imgsForSend.length
+        ? '🖼 视觉模型识别中…（模型：' + ($('visionModel').value || '默认视觉模型') + '）'
+        : '⏳ 思考中…（工具调用与回复将实时显示）';
       log.appendChild(pendingEl);
       scrollLog();
       $('send').disabled = true;
@@ -371,7 +498,7 @@
         const res = await fetch('/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: msg, conv_id: convId }),
+          body: JSON.stringify({ message: msg, conv_id: convId, images: imgsForSend.map((a) => ({ data: a.data, name: a.name, mime: a.mime })) }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const reader = res.body.getReader();
@@ -425,10 +552,12 @@
 
     $('saveSettings').onclick = async () => {
       const akVal = $('apiKey').value.trim();
-      const body: any = {
+      // 注意：浏览器原生 <script> 不编译 TS 注解，写 `: any` 会让整段 script 停止解析 → 所有按钮无响应
+      const body = {
         // 空值直接省略：历史上传 null 会被服务端写成字面量 "null"，导致后续全部 401
         base_url: $('baseUrl').value,
         model: $('model').value,
+        vision_model: $('visionModel').value,
         max_steps: parseInt($('maxSteps').value || '12', 10),
         use_mock: $('useMock').checked,
       };

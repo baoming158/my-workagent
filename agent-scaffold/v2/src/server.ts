@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
 import {
-  DEFAULT_BASE_URL, DEFAULT_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock, sanitizeApiKey,
+  DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_VISION_MODEL, VERSION, ENV_PATH, ENV_CANDIDATES, maskKey, resolveUseMock, sanitizeApiKey,
 } from './config';
 import { initMemory, ensureConversation, renameConversation, addMessage, getRecentHistory, getConversationMessages, listConversations, getAllFacts, resetMemory, storageMode, orphanUserCutIndex, deleteMessagesFrom, listLlmLogs } from './memory';
 import { runAgent } from './agent/engine';
@@ -72,8 +72,22 @@ export async function startServer(): Promise<http.Server> {
   app.use((_req, res, next) => { res.header('Access-Control-Allow-Origin', '*'); res.header('Access-Control-Allow-Headers', '*'); res.header('Access-Control-Allow-Methods', '*'); next(); });
 
   // 静态前端（Electron 窗口直接 loadURL 这个端口，必须能拿到 index.html）
-  // build/ 的上一级即项目根，frontend/ 与 src/ 同级
-  app.use(express.static(path.join(__dirname, '..', 'frontend')));
+  // 打包后 frontend 走 asarUnpack 解包到真实文件系统 app.asar.unpacked/frontend，
+  // 因为 express.static 在 asar 虚拟路径下不可靠（serve-static 对 asar 的 fs 操作会 404/ENOENT）。
+  // 优先用解包后的真实路径；dev 态（process.resourcesPath 不存在）直接回退 __dirname/.. 真实目录。
+  const unpackedFrontend = process.resourcesPath
+    ? path.join(process.resourcesPath, 'app.asar.unpacked', 'frontend')
+    : path.join(__dirname, '..', 'frontend');
+  const frontendRoot = fs.existsSync(unpackedFrontend)
+    ? unpackedFrontend
+    : path.join(__dirname, '..', 'frontend');
+  console.log(`[static] frontendRoot=${frontendRoot} exists=${fs.existsSync(frontendRoot)}`);
+  app.use(express.static(frontendRoot));
+
+  // 工具列表：前端初始化时单独 GET /api/tools 用来填工具下拉；不能只塞在 server-info 里
+  app.get('/api/tools', (_req, res) => {
+    res.json({ ok: true, tools: listTools() });
+  });
 
   app.get('/api/server-info', (_req, res) => {
     const mock = resolveUseMock();
@@ -89,8 +103,10 @@ export async function startServer(): Promise<http.Server> {
       api_key_masked: maskKey(process.env.OPENAI_API_KEY || ''),
       base_url: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
       model: process.env.MODEL || DEFAULT_MODEL,
+      vision_model: process.env.VISION_MODEL || DEFAULT_VISION_MODEL,
       default_base_url: DEFAULT_BASE_URL,
       default_model: DEFAULT_MODEL,
+      default_vision_model: DEFAULT_VISION_MODEL,
       storage_mode: storageMode(),
       env_path: ENV_PATH,
       work_dir: getWorkDir(),
@@ -156,6 +172,7 @@ export async function startServer(): Promise<http.Server> {
     }
     if (!KEY_NULLISH(body.base_url)) values.OPENAI_BASE_URL = String(body.base_url).trim();
     if (!KEY_NULLISH(body.model)) values.MODEL = String(body.model).trim();
+    if (!KEY_NULLISH(body.vision_model)) values.VISION_MODEL = String(body.vision_model).trim();
     if (body.use_mock !== undefined) values.USE_MOCK = body.use_mock ? '1' : '0';
     if (body.max_steps !== undefined && body.max_steps > 0) values.MAX_STEPS = String(body.max_steps);
     let savedTo = '';
@@ -173,6 +190,17 @@ export async function startServer(): Promise<http.Server> {
 
   app.post('/chat', async (req, res) => {
     const message = req.body?.message || '';
+    // 多模态附件：[{data:'data:image/png;base64,...', name?, mime?}]
+    // 入库时只存 text，图片作为当轮 multimodal content 临时注入 engine（不进 history，避免 SQLite 巨型化）
+    const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+    const images = rawImages
+      .filter((x: any) => x && typeof x.data === 'string' && x.data.startsWith('data:'))
+      // 单张 8MB 上限（base64 体积约为原文件 4/3），多图总 32MB 上限；超出丢弃避免 OOM
+      .slice(0, 8)
+      .filter((x: any) => x.data.length <= 8 * 1024 * 1024);
+    if (images.length < rawImages.length) {
+      console.warn(`[chat] 丢弃 ${rawImages.length - images.length} 个过大/非法图片附件`);
+    }
     const convId = req.body?.conv_id || 'default';
     ensureConversation(convId);
     // 首条消息自动命名会话（对标 WorkBuddy 会话列表）
@@ -209,7 +237,7 @@ export async function startServer(): Promise<http.Server> {
       }
     }, 5000);
     try {
-      for await (const evt of runAgent(message, convId, history)) {
+      for await (const evt of runAgent(message, convId, history, images)) {
         lastActive = Date.now();
         if (evt.type === 'token' || evt.type === 'token_delta') assistant += evt.text;
         res.write(`data: ${JSON.stringify(evt)}\n\n`);

@@ -20,11 +20,21 @@ interface McpServerCfg { command: string; args?: string[]; env?: Record<string, 
 let msgId = 1;
 const nextId = () => msgId++;
 
+// 所有 MCP 子进程实例登记表：退出时统一回收（shutdownMcpServers）
+const clients: McpClient[] = [];
+
 class McpClient {
   private proc: ChildProcessWithoutNullStreams;
   private buffer = '';
   private pending = new Map<number, (r: any) => void>();
   private toolList: { name: string; description: string; inputSchema: any }[] = [];
+
+  /** 结束 MCP server 子进程（应用退出时必须调用，否则子进程成孤儿残留——映像名同为 MiniAgentWorkbenchV2.exe，用户会在任务管理器看到"退不干净"） */
+  dispose() {
+    try { this.proc.kill(); } catch {}
+    // pending 的请求不再有意义，直接清空避免退出时定时器/回调悬挂
+    this.pending.clear();
+  }
 
   constructor(cfg: McpServerCfg) {
     const env: Record<string, string> = { ...process.env, ...(cfg.env || {}) };
@@ -140,6 +150,7 @@ export function loadMcpServers(configPath?: string) {
       // 相对脚本路径 → 相对配置目录的绝对路径（兼容 asar unpack 改写）
       if (sc.args?.length) sc.args = sc.args.map((a) => resolveScriptArg(a, baseDir));
       const client = new McpClient(sc);
+      clients.push(client);
       client.init().then(() => {
         const tools = client.getTools();
         for (const t of tools) registerTool(t);
@@ -149,4 +160,10 @@ export function loadMcpServers(configPath?: string) {
       console.warn(`[mcp] ✗ "${name}" 启动失败:`, e?.message || e);
     }
   }
+}
+
+/** 退出时统一回收所有 MCP 子进程（由 Electron main 的 will-quit 调用） */
+export function shutdownMcpServers() {
+  for (const c of clients) c.dispose();
+  clients.length = 0;
 }

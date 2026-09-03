@@ -53,13 +53,23 @@ function createWindow() {
     backgroundColor: '#0f1115', // 与前端背景一致，避免白屏闪烁
     autoHideMenuBar: true,       // 隐藏默认菜单栏
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      // preload 必须从真实文件系统加载；asar 内的 preload 在 Electron 33 下会导致页面无法完成加载。
+      // 打包态指向 app.asar.unpacked/electron/preload.js，dev 态回退真实路径 __dirname/preload.js。
+      preload: process.resourcesPath
+        ? path.join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'preload.js')
+        : path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
   mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
+    trace(`window did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+  });
+  mainWindow.webContents.on('did-finish-load', () => {
+    trace('window did-finish-load: ' + mainWindow.webContents.getURL());
+  });
   // 关闭按钮 → 隐藏到托盘（后台常驻），真正退出走托盘菜单
   mainWindow.on('close', (e) => {
     if (!isQuitting) {
@@ -99,4 +109,21 @@ if (!gotLock) {
   // 关窗仅隐藏到托盘，进程常驻；由托盘「退出」真正结束
   app.on('window-all-closed', () => { /* keep running in tray */ });
   app.on('before-quit', () => { isQuitting = true; });
+  // 真正退出时统一清理：关 HTTP server + 回收 MCP 子进程，最后强制 exit 兜底。
+  // 不清理的话，MCP server 子进程（映像名同为 MiniAgentWorkbenchV2.exe）会成孤儿残留，
+  // 用户表现为「退出后任务管理器里进程退不干净」。
+  app.on('will-quit', (e) => {
+    e.preventDefault(); // 先拦截默认退出，完成清理后自行 exit
+    try {
+      trace('quit: 开始清理');
+      if (server && typeof server.close === 'function') server.close();
+      const { shutdownMcpServers } = require('../build/mcp.js');
+      shutdownMcpServers();
+      trace('quit: 清理完成');
+    } catch (err) {
+      trace('quit: 清理异常 ' + ((err && err.message) || err));
+    }
+    // 兜底：即使有句柄/回调未释放，也强制结束进程（保证不残留）
+    app.exit(0);
+  });
 }

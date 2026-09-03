@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { DEFAULT_BASE_URL, DEFAULT_MODEL, resolveUseMock, sanitizeApiKey } from '../config';
+import { DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_VISION_MODEL, resolveUseMock, sanitizeApiKey } from '../config';
 import { getToolSchemas, executeTool, getTool } from '../skills';
 import { addMessage, getAllFacts, logLlmCall } from '../memory';
 import { getWorkDir } from '../tools';
@@ -63,17 +63,25 @@ function liveConfig() {
     apiKey: sanitizeApiKey(process.env.OPENAI_API_KEY),
     baseURL: process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL,
     model: process.env.MODEL || DEFAULT_MODEL,
+    visionModel: process.env.VISION_MODEL || DEFAULT_VISION_MODEL,
     useMock: resolveUseMock().useMock,
     maxSteps: parseInt(process.env.MAX_STEPS || '12', 10),
   };
 }
 
+/** 多模态附件：data URL 形式（data:image/png;base64,...），OpenAI 兼容 image_url 直接支持 */
+export interface ImageAttachment { data: string; mime?: string; name?: string; }
+
 export async function* runAgent(
   message: string,
   convId: string,
-  history: { role: string; content: string }[]
+  history: { role: string; content: string }[],
+  images: ImageAttachment[] = []
 ): AsyncGenerator<AgentEvent> {
   const cfg = liveConfig();
+  // 含图 → 自动切到视觉模型（主模型多不支持 vision）；同一 base_url、同一 Key
+  const useVisionModel = images.length > 0;
+  const activeModel = useVisionModel ? cfg.visionModel : cfg.model;
   if (cfg.useMock) {
     const t0 = Date.now();
     yield recordUsage({
@@ -90,10 +98,24 @@ export async function* runAgent(
     return;
   }
 
+  // 组装 user content：无图 → string，有图 → 多模态数组（OpenAI ChatCompletion 兼容格式）
+  // 即使空文本也能发图（兜底「（用户发送了一张图片）」避免部分 provider 拒绝空 content）
+  let userContent: any = message;
+  if (useVisionModel) {
+    const textPart = message?.trim() ? message : '（用户发送了一张图片，请描述或回答相关问题）';
+    userContent = [
+      { type: 'text', text: textPart },
+      ...images.map((img) => ({
+        type: 'image_url' as const,
+        image_url: { url: img.data }, // data URL: data:image/png;base64,...
+      })),
+    ];
+  }
+
   const messages: any[] = [
     { role: 'system', content: buildSystemPrompt() },
     ...history.map((h) => ({ role: h.role, content: h.content })),
-    { role: 'user', content: message },
+    { role: 'user', content: userContent },
   ];
   const client = new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL });
   const tools = getToolSchemas();
@@ -106,7 +128,7 @@ export async function* runAgent(
     const stepStart = Date.now();
     try {
       stream = await client.chat.completions.create({
-        model: cfg.model,
+        model: activeModel,
         messages,
         tools: tools.length ? tools : undefined,
         stream: true,
@@ -118,7 +140,7 @@ export async function* runAgent(
       if (/stream_options|400/i.test(msg)) {
         withUsage = false;
         stream = await client.chat.completions.create({
-          model: cfg.model,
+          model: activeModel,
           messages,
           tools: tools.length ? tools : undefined,
           stream: true,
@@ -127,7 +149,7 @@ export async function* runAgent(
       } else {
         // LLM 调用失败也留痕（含模型地址），便于排查网络/鉴权问题
         yield recordUsage({
-          conv_id: convId, question: message, model: cfg.model, base_url: cfg.baseURL,
+          conv_id: convId, question: message, model: activeModel, base_url: cfg.baseURL,
           prompt_tokens: null, completion_tokens: null, total_tokens: null,
           duration_ms: Date.now() - stepStart, ok: false, error: msg,
         });
@@ -142,10 +164,15 @@ export async function* runAgent(
       if (u) usage = u;
       const delta = (chunk as any).choices?.[0]?.delta;
       if (!delta) continue;
-      if (delta.content) {
-        content += delta.content;
-        // WorkBuddy 式逐字流式：内容边生成边推给前端（前端在同一块内追加显示）
-        yield { type: 'token_delta', text: delta.content };
+      // 文本字段兼容：OpenAI 标准在 delta.content；部分 provider（Qwen3-VL / Qwen3-VL-Thinking 等）
+      // 会用 delta.text 或 delta.reasoning_content（深度思考），vision 模型有时把 multimodal 输出塞到 delta.content 数组里
+      let piece = '';
+      if (typeof delta.content === 'string') piece = delta.content;
+      else if (typeof delta.text === 'string') piece = delta.text;
+      else if (typeof delta.reasoning_content === 'string') piece = delta.reasoning_content;
+      if (piece) {
+        content += piece;
+        yield { type: 'token_delta', text: piece };
       }
       for (const tc of delta.tool_calls || []) {
         const i = tc.index;
@@ -157,7 +184,7 @@ export async function* runAgent(
     }
     // 每次 LLM 调用留痕：模型地址 + token 消耗（usage 为 null 表示 provider 流式未回用量）
     yield recordUsage({
-      conv_id: convId, question: message, model: cfg.model, base_url: cfg.baseURL,
+      conv_id: convId, question: message, model: activeModel, base_url: cfg.baseURL,
       prompt_tokens: usage?.prompt_tokens ?? null,
       completion_tokens: usage?.completion_tokens ?? null,
       total_tokens: usage?.total_tokens ?? null,
@@ -186,7 +213,13 @@ export async function* runAgent(
     }
     // 空响应兜底：某些 LLM 在 user-only 历史 / 上下文超限 / 临时故障时会回空 content
     // + 无 tool_call，无声 yield done 会让前端只看见「消息已发但无回复」。
-    // 这里 yield error 给前端明确提示，并尝试把空对话折叠为新会话（去掉旧孤立历史）让下一轮重发能恢复。
+    // 但**视觉/多模态模型**可能返回空 delta.content（如 Qwen-VL 在多模态输出时用空 content 占位，
+    // 真实文本在后续 chunk 或仅体现在 usage.completion_tokens）—— 此时按「用了 token 就认为有响应」放行，
+    // 避免被本兜底误判为「未返回」。文本虽未流式推给 UI，但至少 llm_usage 行会告知实际 token。
+    if (useVisionModel && usage && usage.completion_tokens > 0) {
+      yield { type: 'done', note: '（视觉模型响应已生成但未流式推送，token 已记录）' };
+      return;
+    }
     yield {
       type: 'error',
       text: '模型本轮未返回内容（可能因历史对话不合法或上下文超限）。已自动清理该会话尾部孤立消息，请重新发送一次。',
@@ -199,7 +232,7 @@ export async function* runAgent(
     const sStart = Date.now();
     let usageSummary: any = null;
     const sStream: any = await client.chat.completions.create({
-      model: cfg.model,
+      model: activeModel,
       messages: [...messages, { role: 'user', content: summaryPrompt }],
       stream: true,
       temperature: 0,
@@ -211,7 +244,7 @@ export async function* runAgent(
       if (d?.content) { s += d.content; yield { type: 'token_delta', text: d.content }; }
     }
     yield recordUsage({
-      conv_id: convId, question: summaryPrompt, model: cfg.model, base_url: cfg.baseURL,
+      conv_id: convId, question: summaryPrompt, model: activeModel, base_url: cfg.baseURL,
       prompt_tokens: usageSummary?.prompt_tokens ?? null,
       completion_tokens: usageSummary?.completion_tokens ?? null,
       total_tokens: usageSummary?.total_tokens ?? null,

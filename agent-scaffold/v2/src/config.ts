@@ -6,6 +6,10 @@ import * as fs from 'fs';
 // 默认值（兜底常量；真实值来自环境变量 / .env / 设置抽屉）
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
 export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V3';
+// 多模态（vision）默认模型：用户发图时自动用此模型（仍走同一 base_url）。
+// 注意：Qwen2-VL-72B / Qwen2.5-VL-72B 系列已停用；改用当前硅基流动主推的 Qwen3-VL 系列。
+// 8B 版本最便宜稳定；32B-Instruct 效果更好但较贵。用户可在 ⚙ 设置自行覆盖。
+export const DEFAULT_VISION_MODEL = 'Qwen/Qwen3-VL-8B-Instruct';
 
 // 跨平台用户数据目录（对标 launcher.py 的 get_app_support_dir）
 export const APP_SUPPORT_DIR = path.join(
@@ -50,6 +54,7 @@ loadEnvFromCandidates();
 export const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 export const LLM_BASE_URL = process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL;
 export const LLM_MODEL = process.env.MODEL || DEFAULT_MODEL;
+export const LLM_VISION_MODEL = process.env.VISION_MODEL || DEFAULT_VISION_MODEL;
 
 /** 旧字段：保留兼容。引擎层已统一改用 resolveUseMock() */
 export const USE_MOCK = (process.env.USE_MOCK || '0') === '1';
